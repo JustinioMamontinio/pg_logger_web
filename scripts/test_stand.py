@@ -21,6 +21,7 @@ os.environ.update({
     'TEST_WEB_URL':'http://127.0.0.1:'+config['WEB_PORT'],
     'TEST_WEB_PASSWORD':login['APP_PASSWORD'],
     'SQL_LOG_PATH':str(root/'artifacts/test-sql.jsonl'),
+    'CONNECTION_STORE':str(root/'artifacts/test-connections.sqlite3'),
 })
 suite=unittest.defaultTestLoader.discover(str(root/'tests'))
 (root/'artifacts').mkdir(exist_ok=True)

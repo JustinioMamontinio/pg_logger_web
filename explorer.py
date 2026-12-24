@@ -3,10 +3,11 @@ import json
 import os
 from psycopg import sql
 import db
+import connections
 
 
 def profiles():
-    result = {'default': {'label': 'РћСЃРЅРѕРІРЅР°СЏ Р±Р°Р·Р°', **db.db_config()}}
+    result = {'default': {'label': 'Основная база', **db.db_config()}}
     path = os.getenv('DB_PROFILES_FILE')
     if path:
         with open(path, encoding='utf-8') as source:
@@ -18,6 +19,7 @@ def profiles():
             if set(settings) - allowed:
                 raise ValueError('Unsupported connection setting')
             result[name] = settings
+    result.update(connections.all_profiles())
     return result
 
 
@@ -70,6 +72,16 @@ def metadata(profile, schema, table, sid=None):
     while info['token_alias'] in [c['name'] for c in columns]:
         info['token_alias'] += '_'
     info['keys'] = [c['name'] for c in columns if c['pk']]
+    info['physical_key'] = not info['keys'] and info['relkind'] in ('r','p')
+    if info['physical_key']:
+        used = {c['name'] for c in columns} | {info['version_alias'],info['token_alias']}
+        for system_name in ('ctid','tableoid'):
+            alias = '__row_' + system_name
+            while alias in used:
+                alias += '_'
+            used.add(alias)
+            info[system_name + '_alias'] = alias
+            info['keys'].append(alias)
     info['can_update'] = any(c['can_update'] and not c['identity'] and not c['generated'] for c in columns)
     info['editable'] = bool(info['keys']) and info['relkind'] in ('r','p')
     info['can_delete'] = run(profile,'privileges',
@@ -78,11 +90,21 @@ def metadata(profile, schema, table, sid=None):
     return info
 
 
+def identity_where(info):
+    """A physical key always includes relation OID to disambiguate partitions."""
+    if info['physical_key']:
+        return sql.SQL('ctid = %s::tid AND tableoid = %s::oid')
+    return sql.SQL(' AND ').join(sql.SQL('{} = %s').format(sql.Identifier(k)) for k in info['keys'])
+
+
 def rows(profile, info, page=0, sid=None):
     relation=sql.Identifier(info['schema'],info['name'])
     # PostgreSQL text output round-trips arrays, ranges, JSON, dates, enums, UUID and numerics.
     fields=sql.SQL(',').join(sql.SQL('{}::text AS {}').format(sql.Identifier(c['name']),sql.Identifier(c['name'])) for c in info['columns'])
     version=sql.SQL(', xmin::text AS {}').format(sql.Identifier(info['version_alias'])) if info['editable'] else sql.SQL('')
+    if info['physical_key']:
+        fields += sql.SQL(',ctid::text AS {},tableoid::text AS {}').format(
+            sql.Identifier(info['ctid_alias']),sql.Identifier(info['tableoid_alias']))
     order=sql.SQL(' ORDER BY {}').format(sql.SQL(',').join(map(sql.Identifier,info['keys']))) if info['keys'] else sql.SQL('')
     statement=sql.SQL('SELECT {}{} FROM {}{} LIMIT %s OFFSET %s').format(fields,version,relation,order)
     return run(profile,'rows',statement,(51,page*50),sid=sid)
@@ -107,7 +129,7 @@ def mutate(profile, info, action, values, key=None, version=None, sid=None):
     else:
         if set(key or {})!=set(info['keys']):
             raise ValueError('Invalid primary key')
-        where=sql.SQL(' AND ').join(sql.SQL('{} = %s').format(sql.Identifier(k)) for k in info['keys'])
+        where=identity_where(info)
         where+=sql.SQL(' AND xmin::text = %s')
         if action=='UPDATE':
             if not values:

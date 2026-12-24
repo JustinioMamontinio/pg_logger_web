@@ -1,0 +1,11 @@
+{% extends 'base.html' %}{% block content %}
+<section class="panel connection-form"><h1>Добавить подключение</h1>
+<p>Проверим доступ к PostgreSQL и добавим базу в список подключений. Учётные данные сохраняются только на сервере приложения.</p>
+<form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+{% for name,label,default in [('label','Название подключения',''),('host','Сервер / IP',''),('port','Порт','5432'),('dbname','База данных',''),('user','Пользователь','')] %}
+<label>{{ label }}<input name="{{ name }}" value="{{ request.form.get(name,default) }}" {% if name=='port' %}type="number" min="1" max="65535"{% else %}maxlength="255"{% endif %} required></label>{% endfor %}
+<label>Пароль<input name="password" type="password" autocomplete="new-password" maxlength="4096"></label>
+<label>SSL<select name="sslmode">{% for mode,label in [('prefer','По возможности (prefer)'),('require','Обязательное шифрование (require)'),('verify-full','Шифрование, проверка CA и имени сервера (verify-full)'),('verify-ca','Шифрование и проверка CA (verify-ca)'),('disable','Без SSL (disable)')] %}<option value="{{ mode }}" {% if request.form.get('sslmode','prefer')==mode %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+<p>Если приложение работает в Docker, PostgreSQL на этом компьютере доступен по адресу <code>host.docker.internal</code>. Для базы стенда: сервер <code>db</code>, порт <code>5432</code>. Для verify-ca/verify-full сертификат CA должен быть установлен на сервере приложения.</p>
+<button>Проверить и сохранить</button><a class="cancel" href="{{ url_for('browse') }}">Отмена</a>
+</form></section>{% endblock %}

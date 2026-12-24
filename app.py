@@ -11,6 +11,7 @@ from flask import Flask, abort, render_template, request, redirect, url_for, ses
 from werkzeug.security import check_password_hash, generate_password_hash
 import db
 import explorer
+import connections
 from itsdangerous import URLSafeTimedSerializer, BadSignature
 
 load_dotenv(Path(__file__).with_name('.env'))
@@ -98,57 +99,6 @@ def index():
     return redirect(url_for('browse'))
 
 
-@app.route('/customers')
-def customers():
-    return render_template('customers.html', customers=query('customers'))
-
-
-def validate_customer(form):
-    name = form.get('full_name','').strip()
-    email = form.get('email','').strip()
-    phone = form.get('phone','').strip()
-    if not 2 <= len(name) <= 200:
-        return None, 'Имя должно содержать от 2 до 200 символов'
-    if len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
-        return None, 'Введите корректный адрес электронной почты'
-    if len(phone) > 40:
-        return None, 'Телефон должен содержать не более 40 символов'
-    return (name, email, phone or None), None
-
-
-def customer_form(customer=None):
-    title = 'Изменение клиента' if customer else 'Добавление клиента'
-    if request.method == 'POST':
-        values, error = validate_customer(request.form)
-        if error:
-            flash(error, 'error')
-        else:
-            try:
-                if customer:
-                    query('update_customer', (customer['id'], *values))
-                else:
-                    query('add_customer', values)
-                flash('Данные клиента сохранены', 'success')
-                return redirect(url_for('customers'))
-            except psycopg.Error as exc:
-                flash('Операция отклонена. Код ошибки: ' + (exc.sqlstate or '08000') + '. Сведения переданы в журнал.', 'error')
-        customer = dict(request.form)
-    return render_template('customer_form.html', customer=customer, page_title=title)
-
-
-@app.route('/customers/add', methods=['GET', 'POST'])
-def add_customer():
-    return customer_form()
-
-
-@app.route('/customers/<int:customer_id>/edit', methods=['GET', 'POST'])
-def edit_customer(customer_id):
-    rows = query('customer', (customer_id,))
-    if not rows:
-        abort(404)
-    return customer_form(rows[0])
-
-
 @app.route('/logs')
 def logs():
     fields = ('since','until','sqlstate','table','constraint','user','application','database')
@@ -176,6 +126,29 @@ def logs():
 @app.route('/queries')
 def queries():
     return render_template('queries.html', events=query('queries'))
+
+
+@app.route('/connections/add', methods=['GET','POST'])
+def add_connection():
+    if request.method == 'POST':
+        try:
+            settings = connections.validate(request.form)
+            target = {k:v for k,v in settings.items() if k != 'label'}
+            target.update(application_name='coursework_connection_check',connect_timeout=3,
+                          options='-c statement_timeout=5000')
+            db.execute_statement('connection.check','SELECT',
+                'SELECT current_database() AS database_name', config=target,
+                session_id=session.get('session_id'))
+            profile = connections.save(settings)
+            flash('Подключение проверено и сохранено.','success')
+            return redirect(url_for('browse',profile=profile))
+        except ValueError as exc:
+            flash(str(exc),'error')
+        except psycopg.Error:
+            flash('Не удалось подключиться. Проверьте сервер, порт, базу, пользователя, пароль и режим SSL.','error')
+        except OSError:
+            flash('Не удалось сохранить подключение в серверное хранилище.','error')
+    return render_template('connection_form.html')
 
 
 @app.route('/data')
@@ -243,7 +216,7 @@ def change_row():
             statement=sql.SQL('SELECT {} FROM {} WHERE {}').format(
                 sql.SQL(',').join(sql.SQL('{}::text AS {}').format(sql.Identifier(c['name']),sql.Identifier(c['name'])) for c in info['columns']),
                 sql.Identifier(schema,table),
-                sql.SQL(' AND ').join(sql.SQL('{}=%s').format(sql.Identifier(k)) for k in info['keys']))
+                explorer.identity_where(info))
             found=explorer.run(profile,'row',statement,[identity['key'][k] for k in info['keys']],sid=sid)
             if not found:
                 abort(404)

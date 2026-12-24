@@ -104,7 +104,7 @@ class StandTests(unittest.TestCase):
         self.assertEqual(self.run_query('customer',(row['id'],)),[])
 
     def test_09_permission_error(self):
-        with patch.dict(db.QUERIES, {'forbidden':('DELETE','DELETE FROM app_data.customers WHERE id=%s')}):
+        with patch.dict(db.QUERIES, {'forbidden':('DELETE','DELETE FROM app_log.constraint_violation_log WHERE backend_pid=%s')}):
             self.assert_error('forbidden',(-1,),'42501','ACCESS')
 
     def test_10_user_exception(self):
@@ -177,7 +177,7 @@ class StandTests(unittest.TestCase):
 
     def test_19_web_security_and_validation(self):
         client=web.app.test_client()
-        self.assertEqual(client.get('/customers').status_code,302)
+        self.assertEqual(client.get('/data').status_code,302)
         self.assertEqual(client.post('/login',data={'username':'admin','password':'bad'}).status_code,400)
         client.get('/login')
         with client.session_transaction() as s:
@@ -188,12 +188,13 @@ class StandTests(unittest.TestCase):
         self.assertEqual(client.get('/logout').status_code,405)
         self.assertEqual(client.get('/customers/999999999/edit').status_code,404)
         self.assertEqual(client.get('/logs?since=not-a-date').status_code,400)
-        r=client.post('/customers/add',data={'csrf_token':token,'full_name':'X','email':self.email,'phone':''})
+        r=client.post('/connections/add',data={'csrf_token':token,'label':'Название','host':'db','port':'bad','dbname':self.email,'user':'reader','password':'PRIVATE_PASSWORD','sslmode':'prefer'})
         self.assertEqual(r.status_code,200)
         self.assertIn(self.email,r.get_data(as_text=True))
+        self.assertNotIn('PRIVATE_PASSWORD',r.get_data(as_text=True))
         with patch('db.execute',side_effect=psycopg.OperationalError('secret failure')):
             with self.assertLogs(web.app.logger,level='ERROR'):
-                r=client.get('/customers')
+                r=client.get('/logs')
         self.assertEqual(r.status_code,503)
         self.assertNotIn('secret failure',r.get_data(as_text=True))
 
@@ -209,14 +210,20 @@ class StandTests(unittest.TestCase):
         login=get('/login')
         page=post('/login',{'csrf_token':token(login),'username':'admin','password':os.environ['TEST_WEB_PASSWORD']})
         self.assertIn('Базы и таблицы',page)
-        form=get('/customers/add')
-        page=post('/customers/add',{'csrf_token':token(form),'full_name':'HTTP Customer','email':self.email,'phone':''})
-        self.assertIn(self.email,page)
-        form=get('/customers/add')
-        page=post('/customers/add',{'csrf_token':token(form),'full_name':'Duplicate','email':self.email,'phone':''})
+        path='/data/change?profile=default&schema=app_data&table=customers'
+        form=get(path)
+        data={'csrf_token':token(form),'profile':'default','schema':'app_data','table':'customers','action':'INSERT',
+              'mode_1':'value','value_1':'HTTP Customer','mode_2':'value','value_2':self.email}
+        page=post('/data/change',data)
+        self.assertIn('Операция выполнена',page)
+        form=get(path)
+        data['csrf_token']=token(form)
+        page=post('/data/change',data)
         self.assertIn('23505',page)
         self.assertIn('UNIQUE',get('/logs?sqlstate=23505'))
-        self.assertIn('add_customer',get('/queries'))
+        self.assertIn('explorer.insert',get('/queries'))
+        self.assertIn('coursework_db',get('/queries'))
+        self.assertNotIn('Учебный пример',page)
         self.assertEqual(json.loads(get('/health'))['status'],'ok')
 
     def test_21_reservation_cannot_reference_hidden_customer(self):
