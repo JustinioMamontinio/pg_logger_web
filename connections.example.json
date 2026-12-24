@@ -1,0 +1,11 @@
+{
+  "warehouse": {
+    "label": "Склад",
+    "host": "host.docker.internal",
+    "port": 5432,
+    "dbname": "warehouse",
+    "user": "warehouse_editor",
+    "password": "replace-locally",
+    "sslmode": "prefer"
+  }
+}

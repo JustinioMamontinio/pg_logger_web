@@ -208,7 +208,7 @@ class StandTests(unittest.TestCase):
             return opener.open(base+path,urllib.parse.urlencode(data).encode(),timeout=15).read().decode()
         login=get('/login')
         page=post('/login',{'csrf_token':token(login),'username':'admin','password':os.environ['TEST_WEB_PASSWORD']})
-        self.assertIn('Клиенты',page)
+        self.assertIn('Базы и таблицы',page)
         form=get('/customers/add')
         page=post('/customers/add',{'csrf_token':token(form),'full_name':'HTTP Customer','email':self.email,'phone':''})
         self.assertIn(self.email,page)

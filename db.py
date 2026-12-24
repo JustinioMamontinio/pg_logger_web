@@ -12,6 +12,16 @@ from uuid import uuid4
 import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from psycopg import sql
+
+
+def parameterized_sql(statement):
+    # psycopg's placeholder parser also sees percent signs inside quoted identifiers.
+    if isinstance(statement, sql.Identifier):
+        return statement.as_string().replace('%', '%%')
+    if isinstance(statement, sql.Composed):
+        return ''.join(parameterized_sql(part) for part in statement)
+    return statement if isinstance(statement, str) else statement.as_string()
 
 QUERIES = {
     'customers': ('SELECT', 'SELECT id,full_name,email,phone,created_at FROM app_data.customers ORDER BY id LIMIT 500'),
@@ -39,6 +49,9 @@ QUERIES = {
     'timeline': ('SELECT', 'SELECT * FROM app_log.error_timeline(%s,%s,%s)'),
     'queries': ('SELECT', 'SELECT * FROM app_log.query_log ORDER BY occurred_at DESC LIMIT 200'),
 }
+
+QUERIES['events_database'] = ('SELECT', QUERIES['events'][1].replace('ORDER BY occurred_at', 'AND (%s::text IS NULL OR database_name=%s) ORDER BY occurred_at'))
+
 
 
 def db_config(logger=False):
@@ -90,25 +103,34 @@ def execute(name, params=(), *, session_id=None):
     operation, statement = QUERIES[name]  # Unknown names fail before any connection.
     if name == 'action' and params and params[0] in ('INSERT','UPDATE','DELETE','RESERVE','BATCH'):
         operation = params[0]
+    return execute_statement(name, operation, statement, params, session_id=session_id)
+
+
+def execute_statement(name, operation, statement, params=(), *, session_id=None, config=None, expect_one=False):
+    """Internal API: callers compose identifiers with psycopg.sql, values stay bound."""
     started = perf_counter()
-    config = db_config()
+    trusted_diagnostics = config is None
+    config = config or db_config()
+    template = statement if isinstance(statement, str) else statement.as_string()
     event = dict(event_id=str(uuid4()), occurred_at=datetime.now(timezone.utc).isoformat(),
-                 query_hash=hashlib.sha256(statement.encode()).hexdigest(), query_name=name,
+                 query_hash=hashlib.sha256(template.encode()).hexdigest(), query_name=name,
                  operation=operation, duration_ms=0, success=False, row_count=None, sqlstate=None,
                  database_name=config['dbname'], db_user=config['user'], db_role=config['user'],
                  session_id=session_id or str(uuid4()), backend_pid=None, client_address=None,
                  application_name=config['application_name'])
     error = None
     try:
-        with connect() as conn:
+        with psycopg.connect(**config, row_factory=dict_row) as conn:
             origin = conn.execute('''SELECT current_database() AS database_name, session_user AS db_user,
                 current_user AS db_role, pg_backend_pid() AS backend_pid, inet_client_addr()::text AS client_address''').fetchone()
             event.update(origin)
             conn.execute("SELECT set_config('app.event_id',%s,true),set_config('app.session_id',%s,true),set_config('app.query_hash',%s,true)",
                          (event['event_id'], event['session_id'], event['query_hash']))
-            cursor = conn.execute(statement, params)
+            cursor = conn.execute(parameterized_sql(statement), params)
             rows = cursor.fetchall() if cursor.description else []
             event['row_count'] = cursor.rowcount
+            if expect_one and cursor.rowcount != 1:
+                raise psycopg.errors.SerializationFailure('Row changed or is no longer visible')
         event['success'] = True  # Includes successful commit, not just execute().
         return rows
     except psycopg.Error as exc:
@@ -118,11 +140,13 @@ def execute(name, params=(), *, session_id=None):
             detail = json.loads(exc.diag.message_detail or '{}')
         except (ValueError, TypeError):
             detail = {}
-        if isinstance(detail, dict) and detail.get('event_id') == event['event_id'] and detail.get('sqlstate') == state:
+        if trusted_diagnostics and isinstance(detail, dict) and detail.get('event_id') == event['event_id'] and detail.get('sqlstate') == state:
             error = detail
         else:
             kind = {'23514':'CHECK','23502':'NOT NULL','23505':'UNIQUE','23503':'FOREIGN KEY',
                     '23P01':'EXCLUDE','42501':'ACCESS','P1001':'TRIGGER'}.get(state, 'PL/pgSQL' if state.startswith('P') else 'UNKNOWN')
+            if state == '42501' and 'row-level security' in (exc.diag.message_primary or ''):
+                kind = 'RLS'
             error = {k:event[k] for k in ('event_id','occurred_at','database_name','db_user','db_role','session_id',
                      'backend_pid','client_address','application_name','query_hash')}
             error.update(schema_name=exc.diag.schema_name, table_name=exc.diag.table_name, operation=operation,

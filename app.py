@@ -10,6 +10,8 @@ from dotenv import load_dotenv
 from flask import Flask, abort, render_template, request, redirect, url_for, session, flash, jsonify
 from werkzeug.security import check_password_hash, generate_password_hash
 import db
+import explorer
+from itsdangerous import URLSafeTimedSerializer, BadSignature
 
 load_dotenv(Path(__file__).with_name('.env'))
 app = Flask(__name__)
@@ -80,7 +82,7 @@ def login():
         if request.form.get('username') == APP_USERNAME and APP_PASSWORD_HASH and check_password_hash(APP_PASSWORD_HASH, request.form.get('password','')):
             session.clear()
             session.update(logged_in=True, username=APP_USERNAME, session_id=secrets.token_hex(16))
-            return redirect(url_for('customers'))
+            return redirect(url_for('browse'))
         flash('Неверный логин или пароль', 'error')
     return render_template('login.html')
 
@@ -93,7 +95,7 @@ def logout():
 
 @app.route('/')
 def index():
-    return redirect(url_for('customers'))
+    return redirect(url_for('browse'))
 
 
 @app.route('/customers')
@@ -149,7 +151,7 @@ def edit_customer(customer_id):
 
 @app.route('/logs')
 def logs():
-    fields = ('since','until','sqlstate','table','constraint','user','application')
+    fields = ('since','until','sqlstate','table','constraint','user','application','database')
     filters = {key:request.args.get(key,'').strip() for key in fields}
     params = []
     for key in fields:
@@ -165,7 +167,7 @@ def logs():
         params.extend((value,value))
     now = datetime.now(timezone.utc)
     timeline = query('timeline', (now-timedelta(days=1),now,'hour'))
-    return render_template('logs.html', filters=filters, events=query('events',params),
+    return render_template('logs.html', filters=filters, events=query('events_database',params),
         by_type=query('by_type'), by_user=query('by_user'), by_application=query('by_application'),
         by_table=query('by_table'), by_constraint=query('by_constraint'), repeated=query('repeated'),
         timeline=timeline, average=round(sum(r['error_count'] for r in timeline)/len(timeline),2) if timeline else 0)
@@ -174,6 +176,96 @@ def logs():
 @app.route('/queries')
 def queries():
     return render_template('queries.html', events=query('queries'))
+
+
+@app.route('/data')
+def browse():
+    profiles = explorer.profiles()
+    profile = request.args.get('profile', 'default')
+    if profile not in profiles:
+        abort(404)
+    sid=session.get('session_id')
+    tables=explorer.tables(profile,sid)
+    schema=request.args.get('schema')
+    table=request.args.get('table')
+    info=None
+    records=[]
+    page=request.args.get('page',0,type=int)
+    if not 0 <= page <= 100000:
+        abort(400)
+    more=False
+    if schema and table:
+        try:
+            info=explorer.metadata(profile,schema,table,sid)
+        except LookupError:
+            abort(404)
+        records=explorer.rows(profile,info,page,sid)
+        more=len(records)>50
+        records=records[:50]
+        signer=URLSafeTimedSerializer(app.secret_key,salt='row')
+        for row in records:
+            if info['editable']:
+                row_token=signer.dumps({'profile':profile,'schema':schema,'table':table,
+                    'key':{k:row[k] for k in info['keys']},'version':row[info['version_alias']],
+                    'session_id':sid})
+                row[info['token_alias']]=row_token
+    return render_template('data.html',profiles=profiles,profile=profile,tables=tables,
+                           info=info,records=records,page=page,more=more)
+
+
+@app.route('/data/change',methods=['GET','POST'])
+def change_row():
+    args=request.form if request.method=='POST' else request.args
+    profile=args.get('profile','default')
+    schema=args.get('schema','')
+    table=args.get('table','')
+    action=args.get('action','INSERT')
+    if profile not in explorer.profiles() or action not in ('INSERT','UPDATE','DELETE'):
+        abort(400)
+    sid=session.get('session_id')
+    try:
+        info=explorer.metadata(profile,schema,table,sid)
+    except LookupError:
+        abort(404)
+    token=args.get('token','')
+    identity=None
+    initial={}
+    if action!='INSERT':
+        try:
+            identity=URLSafeTimedSerializer(app.secret_key,salt='row').loads(token,max_age=3600)
+        except BadSignature:
+            abort(400,'Row selection expired; reload table')
+        if any(identity.get(k)!=v for k,v in dict(profile=profile,schema=schema,table=table,session_id=sid).items()):
+            abort(400)
+        if request.method=='GET':
+            # Parameterized lookup rather than searching a single page.
+            from psycopg import sql
+            statement=sql.SQL('SELECT {} FROM {} WHERE {}').format(
+                sql.SQL(',').join(sql.SQL('{}::text AS {}').format(sql.Identifier(c['name']),sql.Identifier(c['name'])) for c in info['columns']),
+                sql.Identifier(schema,table),
+                sql.SQL(' AND ').join(sql.SQL('{}=%s').format(sql.Identifier(k)) for k in info['keys']))
+            found=explorer.run(profile,'row',statement,[identity['key'][k] for k in info['keys']],sid=sid)
+            if not found:
+                abort(404)
+            initial=found[0]
+    if request.method=='POST':
+        values={}
+        for i,c in enumerate(info['columns']):
+            mode=args.get('mode_'+str(i),'omit')
+            if mode not in ('omit','null','value'):
+                abort(400)
+            if mode!='omit':
+                values[c['name']]=None if mode=='null' else args.get('value_'+str(i),'')
+        try:
+            explorer.mutate(profile,info,action,values,identity['key'] if identity else None,
+                            identity['version'] if identity else None,sid)
+            flash('Операция выполнена','success')
+            return redirect(url_for('browse',profile=profile,schema=schema,table=table))
+        except ValueError:
+            flash('Выбраны недоступные поля или операция. Обновите структуру таблицы.','error')
+        except psycopg.Error as exc:
+            flash('Операция отклонена: '+(exc.sqlstate or '08000')+'. При конфликте изменений обновите таблицу. Событие передано в журнал.','error')
+    return render_template('row_form.html',profile=profile,info=info,action=action,token=token,initial=initial)
 
 
 if __name__ == '__main__':

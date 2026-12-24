@@ -1,0 +1,7 @@
+# Optional override: copy connections.example.json to connections.json first.
+services:
+  web:
+    environment:
+      DB_PROFILES_FILE: /run/secrets/connections.json
+    volumes:
+      - ./connections.json:/run/secrets/connections.json:ro

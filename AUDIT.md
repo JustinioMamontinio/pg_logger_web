@@ -81,3 +81,8 @@
 - [PostgreSQL 16: Control Structures](https://www.postgresql.org/docs/16/plpgsql-control-structures.html) — EXCEPTION и GET STACKED DIAGNOSTICS.
 - [PostgreSQL 16: Error Reporting and Logging](https://www.postgresql.org/docs/16/runtime-config-logging.html) — JSON-журнал и настройки вывода сообщений/параметров.
 - [Grafana Alloy: file source](https://grafana.com/docs/alloy/latest/reference/components/loki/loki.source.file/) и [processing](https://grafana.com/docs/alloy/latest/reference/components/loki/loki.process/) — сбор, фильтрация и передача журналов.
+
+
+## Дополнение: универсальные таблицы
+
+После исходной проверки добавлен универсальный PostgreSQL-интерфейс `/data` (см. README). Новый режим не зависит от customers или app_data: каталог, типы, ключи и формы определяются по выбранной таблице. Проверка проводится на отдельной временной базе без схем проекта. Центральный аудит сохраняется в исходной базе журнала. Ограничения универсального режима: представления только для чтения, UPDATE/DELETE требуют PK, роли с исключительно постолбцовым SELECT не показываются, интерфейс ввода использует текстовые форматы PostgreSQL. Для сторонней базы серверный обработчик автоматически не устанавливается; независимый канал — JSONL приложения и Loki. Исходная матрица выше описывает также сохранённый учебный PL/pgSQL-режим.
