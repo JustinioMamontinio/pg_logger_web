@@ -1,2 +1,16 @@
-{% extends 'base.html' %}{% block content %}<h1>Журнал ошибок</h1><section class="stats"><div class="panel"><h2>По типам</h2>{% for r in by_type %}<p>{{ r.error_type }} ({{ r.sqlstate }}): <b>{{ r.error_count }}</b></p>{% else %}<p>Ошибок пока нет</p>{% endfor %}</div><div class="panel"><h2>По пользователям БД</h2>{% for r in by_user %}<p>{{ r.db_user or 'неизвестно' }}: <b>{{ r.error_count }}</b></p>{% else %}<p>Ошибок пока нет</p>{% endfor %}</div></section>
-<div class="panel"><h2>Последние события (до 200)</h2><table><thead><tr><th>Время</th><th>Пользователь БД</th><th>Таблица</th><th>Операция</th><th>Тип</th><th>SQLSTATE</th><th>Сообщение</th></tr></thead><tbody>{% for e in events %}<tr><td>{{ e.occurred_at }}</td><td>{{ e.db_user }}</td><td>{{ e.table_name }}</td><td>{{ e.operation }}</td><td>{{ e.error_type }}</td><td>{{ e.sqlstate }}</td><td>{{ e.message_text }}</td></tr>{% else %}<tr><td colspan="7">Записей пока нет</td></tr>{% endfor %}</tbody></table></div>{% endblock %}
+{% extends 'base.html' %}{% block content %}
+<h1>Журнал ошибок</h1>
+<form method="get" class="panel filters">
+{% for key,label in [('since','С (UTC)'),('until','До (UTC, не включая)'),('sqlstate','SQLSTATE'),('table','Таблица'),('constraint','Ограничение'),('user','Пользователь БД'),('application','Приложение')] %}
+<label>{{ label }}<input name="{{ key }}" value="{{ filters[key] }}" {% if key in ['since','until'] %}type="datetime-local"{% endif %}></label>{% endfor %}
+<button>Найти</button><a href="{{ url_for('logs') }}">Сбросить</a></form>
+<div class="panel"><h2>Последние события (до 200)</h2><table><thead><tr><th>Время</th><th>Источник / роль</th><th>Таблица / операция</th><th>Тип</th><th>SQLSTATE / ограничение</th><th>Диагностика</th></tr></thead><tbody>
+{% for e in events %}<tr><td>{{ e.occurred_at }}</td><td>{{ e.db_user }}<br>{{ e.db_role }}</td><td>{{ e.table_name }} / {{ e.operation }}</td><td>{{ e.error_type }}</td><td>{{ e.sqlstate }}<br>{{ e.constraint_name or '—' }}</td><td><details><summary>{{ e.message_text }}</summary><dl>{% for key in ['event_id','database_name','session_id','backend_pid','client_address','application_name','detail_text','hint_text','exception_context','query_hash'] %}<dt>{{ key }}</dt><dd>{{ e[key] or '—' }}</dd>{% endfor %}</dl></details></td></tr>{% else %}<tr><td colspan="6">Записей пока нет</td></tr>{% endfor %}
+</tbody></table></div>
+<h2>Общая статистика журнала (фильтры выше применяются к списку событий)</h2>
+<section class="stats">
+{% for title,rows,key in [('По типам',by_type,'error_type'),('По пользователям',by_user,'db_user'),('По приложениям',by_application,'application_name'),('По таблицам и операциям',by_table,'table_name'),('По ограничениям',by_constraint,'constraint_name')] %}
+<div class="panel"><h2>{{ title }}</h2>{% for r in rows %}<p>{{ r[key] or 'Без имени' }} {{ r.operation or '' }}: <b>{{ r.error_count }}</b>{% if r.percent is defined %} ({{ r.percent }}%){% endif %}</p>{% else %}<p>Ошибок пока нет</p>{% endfor %}</div>{% endfor %}
+<div class="panel"><h2>Повторяющиеся события</h2>{% for r in repeated %}<p>{{ r.sqlstate }} / {{ r.constraint_name or '—' }}: {{ r.error_count }}<br><small>{{ r.query_hash }}</small></p>{% else %}<p>Повторов нет</p>{% endfor %}</div>
+<div class="panel"><h2>Последние 24 часа</h2><p>Среднее за часовой интервал: {{ average }} (включая неполные граничные интервалы)</p><table><tr><th>UTC</th><th>Ошибок</th><th>Пользователей</th></tr>{% for r in timeline %}<tr><td>{{ r.bucket }}</td><td>{{ r.error_count }}</td><td>{{ r.unique_users }}</td></tr>{% endfor %}</table></div>
+</section>{% endblock %}

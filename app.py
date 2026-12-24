@@ -1,203 +1,180 @@
+import hmac
 import os
-import hashlib
-from datetime import datetime, timezone
+import re
+import secrets
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import psycopg
-from psycopg.rows import dict_row
 from dotenv import load_dotenv
-from flask import Flask, render_template, request, redirect, url_for, session, flash
+from flask import Flask, abort, render_template, request, redirect, url_for, session, flash, jsonify
 from werkzeug.security import check_password_hash, generate_password_hash
+import db
 
-load_dotenv()
+load_dotenv(Path(__file__).with_name('.env'))
 app = Flask(__name__)
-app.secret_key = os.getenv("FLASK_SECRET_KEY", "dev-key-change-me")
-app.config["SESSION_COOKIE_HTTPONLY"] = True
-app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-
-APP_USERNAME = os.getenv("APP_USERNAME", "admin")
-# Для учебного запуска пароль задаётся в .env. В production хранить только хеш.
-APP_PASSWORD = os.getenv("APP_PASSWORD", "change-me")
-
-
-def db_config(prefix="DB_"):
-    return {
-        "host": os.getenv(prefix + "HOST", "localhost"),
-        "port": os.getenv(prefix + "PORT", "5432"),
-        "dbname": os.getenv(prefix + "NAME", "coursework_db"),
-        "user": os.getenv(prefix + "USER", "coursework_app"),
-        "password": os.getenv(prefix + "PASSWORD", ""),
-        "application_name": "coursework_web_service",
-    }
+app.secret_key = os.getenv('FLASK_SECRET_KEY') or secrets.token_hex(32)
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax',
+                  SESSION_COOKIE_SECURE=os.getenv('COOKIE_SECURE') == 'true', MAX_CONTENT_LENGTH=16384)
+APP_USERNAME = os.getenv('APP_USERNAME', 'admin')
+APP_PASSWORD_HASH = os.getenv('APP_PASSWORD_HASH', '')
+if not APP_PASSWORD_HASH and os.getenv('APP_PASSWORD'):
+    # Compatibility with existing local .env; new stand stores only the hash.
+    APP_PASSWORD_HASH = generate_password_hash(os.environ['APP_PASSWORD'], method='pbkdf2:sha256')
 
 
-def connect(prefix="DB_"):
-    return psycopg.connect(**db_config(prefix), row_factory=dict_row)
+def csrf_token():
+    if 'csrf' not in session:
+        session['csrf'] = secrets.token_urlsafe(32)
+    return session['csrf']
 
 
-def write_error_after_rollback(error, operation):
-    """Сохраняет событие отдельным соединением после отката основной операции."""
-    state = getattr(error, "sqlstate", None) or "XXXXX"
-    diag = getattr(error, "diag", None)
-    message = str(getattr(diag, "message_primary", None) or "Database operation failed")
-    detail = getattr(diag, "message_detail", None)
-    hint = getattr(diag, "message_hint", None)
-    constraint = getattr(diag, "constraint_name", None)
-    table = getattr(diag, "table_name", None) or "customers"
-    # Не сохраняем исходный SQL и значения параметров.
-    query_hash = hashlib.sha256((operation + ":" + state + ":" + table).encode()).hexdigest()
-    safe_context = {
-        "operation": operation,
-        "web_user": session.get("username", "unknown"),
-        "values_saved": False,
-        "source": "python_after_rollback",
-    }
-    with connect("DB_LOG_") as conn:
-        conn.execute(
-            """INSERT INTO app_log.constraint_violation_log
-            (database_name, db_user, db_role, session_id, backend_pid,
-             client_address, application_name, schema_name, table_name,
-             operation, error_type, constraint_name, sqlstate, message_text,
-             detail_text, hint_text, query_hash, safe_context)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s)
-            """,
-            (
-                os.getenv("DB_LOG_USER", "coursework_logger"),
-                os.getenv("DB_LOG_USER", "coursework_logger"),
-                os.getenv("DB_LOG_USER", "coursework_logger"),
-                session.get("session_id", "web-session"), None, None,
-                "coursework_web_service", "app_data", table, operation,
-                classify_error(state), constraint, state, message[:1000],
-                (detail or "")[:1000], (hint or "")[:1000], query_hash,
-                psycopg.types.json.Jsonb(safe_context),
-            ),
-        )
+app.jinja_env.globals['csrf_token'] = csrf_token
 
 
-def classify_error(state):
-    return {
-        "23514": "CHECK", "23502": "NOT NULL", "23505": "UNIQUE",
-        "23503": "FOREIGN KEY", "23P01": "EXCLUDE", "42501": "RLS / ACCESS",
-    }.get(state, "PL/pgSQL" if state.startswith("P") else "UNKNOWN")
+@app.before_request
+def protect_request():
+    if request.endpoint not in ('login', 'static', 'health') and not session.get('logged_in'):
+        return redirect(url_for('login'))
+    if request.method == 'POST':
+        expected = session.get('csrf', '')
+        if not expected or not hmac.compare_digest(expected, request.form.get('csrf_token', '')):
+            abort(400, 'Invalid CSRF token')
 
 
-def login_required():
-    return session.get("logged_in") is True
+@app.after_request
+def security_headers(response):
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['X-Frame-Options'] = 'DENY'
+    response.headers['Content-Security-Policy'] = "default-src 'self'; frame-ancestors 'none'; form-action 'self'"
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
-@app.route("/login", methods=["GET", "POST"])
+def query(name, params=()):
+    return db.execute(name, params, session_id=session.get('session_id'))
+
+
+@app.errorhandler(psycopg.Error)
+def database_error(exc):
+    # Raw exception strings/tracebacks may disclose SQL parameter values.
+    app.logger.error('Database request failed: sqlstate=%s', exc.sqlstate or '08000')
+    return render_template('error.html', message='База данных временно недоступна или запрос отклонён. Повторите попытку.'), 503
+
+
+@app.route('/health')
+def health():
+    try:
+        with db.connect() as conn:
+            conn.execute('SELECT 1').fetchone()
+        with db.connect(logger=True) as conn:
+            conn.execute('SELECT 1').fetchone()
+        return jsonify(status='ok', database='connected', logger='connected')
+    except psycopg.Error:
+        return jsonify(status='unavailable'), 503
+
+
+@app.route('/login', methods=['GET', 'POST'])
 def login():
-    if request.method == "POST":
-        username = request.form.get("username", "")
-        password = request.form.get("password", "")
-        # Сравнение пароля; учётная запись учебного веб-интерфейса задаётся в .env.
-        if username == APP_USERNAME and password == APP_PASSWORD:
+    if request.method == 'POST':
+        if request.form.get('username') == APP_USERNAME and APP_PASSWORD_HASH and check_password_hash(APP_PASSWORD_HASH, request.form.get('password','')):
             session.clear()
-            session["logged_in"] = True
-            session["username"] = username
-            session["session_id"] = hashlib.sha256(os.urandom(32)).hexdigest()[:20]
-            return redirect(url_for("customers"))
-        flash("Неверный логин или пароль", "error")
-    return render_template("login.html")
+            session.update(logged_in=True, username=APP_USERNAME, session_id=secrets.token_hex(16))
+            return redirect(url_for('customers'))
+        flash('Неверный логин или пароль', 'error')
+    return render_template('login.html')
 
 
-@app.route("/logout")
+@app.route('/logout', methods=['POST'])
 def logout():
     session.clear()
-    return redirect(url_for("login"))
+    return redirect(url_for('login'))
 
 
-@app.route("/")
+@app.route('/')
 def index():
-    if not login_required():
-        return redirect(url_for("login"))
-    return redirect(url_for("customers"))
+    return redirect(url_for('customers'))
 
 
-@app.route("/customers")
+@app.route('/customers')
 def customers():
-    if not login_required():
-        return redirect(url_for("login"))
-    with connect() as conn:
-        rows = conn.execute("SELECT id, full_name, email, phone, created_at FROM app_data.customers ORDER BY id").fetchall()
-    return render_template("customers.html", customers=rows)
+    return render_template('customers.html', customers=query('customers'))
 
 
 def validate_customer(form):
-    name = form.get("full_name", "").strip()
-    email = form.get("email", "").strip()
-    phone = form.get("phone", "").strip()
-    if len(name) < 2:
-        return None, "Имя должно содержать минимум 2 символа"
-    if "@" not in email or "." not in email.split("@")[-1]:
-        return None, "Введите корректный адрес электронной почты"
+    name = form.get('full_name','').strip()
+    email = form.get('email','').strip()
+    phone = form.get('phone','').strip()
+    if not 2 <= len(name) <= 200:
+        return None, 'Имя должно содержать от 2 до 200 символов'
+    if len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        return None, 'Введите корректный адрес электронной почты'
+    if len(phone) > 40:
+        return None, 'Телефон должен содержать не более 40 символов'
     return (name, email, phone or None), None
 
 
-@app.route("/customers/add", methods=["GET", "POST"])
+def customer_form(customer=None):
+    title = 'Изменение клиента' if customer else 'Добавление клиента'
+    if request.method == 'POST':
+        values, error = validate_customer(request.form)
+        if error:
+            flash(error, 'error')
+        else:
+            try:
+                if customer:
+                    query('update_customer', (customer['id'], *values))
+                else:
+                    query('add_customer', values)
+                flash('Данные клиента сохранены', 'success')
+                return redirect(url_for('customers'))
+            except psycopg.Error as exc:
+                flash('Операция отклонена. Код ошибки: ' + (exc.sqlstate or '08000') + '. Сведения переданы в журнал.', 'error')
+        customer = dict(request.form)
+    return render_template('customer_form.html', customer=customer, page_title=title)
+
+
+@app.route('/customers/add', methods=['GET', 'POST'])
 def add_customer():
-    if not login_required():
-        return redirect(url_for("login"))
-    if request.method == "POST":
-        values, error = validate_customer(request.form)
-        if error:
-            flash(error, "error")
-            return render_template("customer_form.html", customer=None, page_title="Добавление клиента")
-        try:
-            with connect() as conn:
-                conn.execute("SELECT app_data.add_customer(%s, %s, %s)", values)
-            flash("Клиент добавлен", "success")
-            return redirect(url_for("customers"))
-        except psycopg.Error as exc:
-            # Контекстный менеджер соединения откатывает транзакцию при исключении.
-            try:
-                write_error_after_rollback(exc, "INSERT")
-            except Exception:
-                app.logger.exception("Не удалось записать ошибку в отдельный журнал")
-            flash("Не удалось добавить клиента. Событие ошибки обработано.", "error")
-    return render_template("customer_form.html", customer=None, page_title="Добавление клиента")
+    return customer_form()
 
 
-@app.route("/customers/<int:customer_id>/edit", methods=["GET", "POST"])
+@app.route('/customers/<int:customer_id>/edit', methods=['GET', 'POST'])
 def edit_customer(customer_id):
-    if not login_required():
-        return redirect(url_for("login"))
-    with connect() as conn:
-        customer = conn.execute("SELECT * FROM app_data.customers WHERE id = %s", (customer_id,)).fetchone()
-    if customer is None:
-        flash("Клиент не найден", "error")
-        return redirect(url_for("customers"))
-    if request.method == "POST":
-        values, error = validate_customer(request.form)
-        if error:
-            flash(error, "error")
-            return render_template("customer_form.html", customer=customer, page_title="Изменение клиента")
-        try:
-            with connect() as conn:
-                conn.execute("SELECT app_data.update_customer(%s, %s, %s, %s)", (customer_id, *values))
-            flash("Данные клиента изменены", "success")
-            return redirect(url_for("customers"))
-        except psycopg.Error as exc:
-            try:
-                write_error_after_rollback(exc, "UPDATE")
-            except Exception:
-                app.logger.exception("Не удалось записать ошибку в отдельный журнал")
-            flash("Не удалось изменить клиента. Событие ошибки обработано.", "error")
-    return render_template("customer_form.html", customer=customer, page_title="Изменение клиента")
+    rows = query('customer', (customer_id,))
+    if not rows:
+        abort(404)
+    return customer_form(rows[0])
 
 
-@app.route("/logs")
+@app.route('/logs')
 def logs():
-    if not login_required():
-        return redirect(url_for("login"))
-    with connect() as conn:
-        events = conn.execute("""SELECT occurred_at, db_user, table_name, operation,
-            error_type, constraint_name, sqlstate, message_text
-            FROM app_log.constraint_violation_log ORDER BY occurred_at DESC LIMIT 200""").fetchall()
-        by_type = conn.execute("SELECT * FROM app_log.errors_by_type ORDER BY error_count DESC").fetchall()
-        by_user = conn.execute("SELECT * FROM app_log.errors_by_user ORDER BY error_count DESC").fetchall()
-    return render_template("logs.html", events=events, by_type=by_type, by_user=by_user)
+    fields = ('since','until','sqlstate','table','constraint','user','application')
+    filters = {key:request.args.get(key,'').strip() for key in fields}
+    params = []
+    for key in fields:
+        value = filters[key] or None
+        if key in ('since','until') and value:
+            try:
+                parsed = datetime.fromisoformat(value)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                value = parsed.isoformat()
+            except ValueError:
+                abort(400, 'Invalid date')
+        params.extend((value,value))
+    now = datetime.now(timezone.utc)
+    timeline = query('timeline', (now-timedelta(days=1),now,'hour'))
+    return render_template('logs.html', filters=filters, events=query('events',params),
+        by_type=query('by_type'), by_user=query('by_user'), by_application=query('by_application'),
+        by_table=query('by_table'), by_constraint=query('by_constraint'), repeated=query('repeated'),
+        timeline=timeline, average=round(sum(r['error_count'] for r in timeline)/len(timeline),2) if timeline else 0)
 
 
-if __name__ == "__main__":
-    app.run(debug=False)
+@app.route('/queries')
+def queries():
+    return render_template('queries.html', events=query('queries'))
+
+
+if __name__ == '__main__':
+    app.run(host='127.0.0.1', debug=False)

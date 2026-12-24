@@ -1,0 +1,30 @@
+"""Run against the dedicated Compose database, never the user's .env database."""
+import os
+from pathlib import Path
+import sys
+import unittest
+from dotenv import dotenv_values
+
+root=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(root))
+config=dotenv_values(root/'.env.stand')
+login=dotenv_values(root/'.env.stand.login')
+for key in list(os.environ):
+    if key.startswith(('DB_','APP_PASSWORD')):
+        del os.environ[key]
+os.environ.update({
+    'DB_HOST':'127.0.0.1','DB_PORT':config['PG_PORT'],'DB_NAME':'coursework_db',
+    'DB_USER':'coursework_app','DB_PASSWORD':config['APP_DB_PASSWORD'],
+    'DB_LOG_USER':'coursework_logger','DB_LOG_PASSWORD':config['LOG_DB_PASSWORD'],
+    'TEST_ADMIN_PASSWORD':config['POSTGRES_PASSWORD'],
+    'FLASK_SECRET_KEY':config['FLASK_SECRET_KEY'], 'APP_PASSWORD_HASH':config['APP_PASSWORD_HASH'],
+    'TEST_WEB_URL':'http://127.0.0.1:'+config['WEB_PORT'],
+    'TEST_WEB_PASSWORD':login['APP_PASSWORD'],
+    'SQL_LOG_PATH':str(root/'artifacts/test-sql.jsonl'),
+})
+suite=unittest.defaultTestLoader.discover(str(root/'tests'))
+(root/'artifacts').mkdir(exist_ok=True)
+with (root/'artifacts/test-results.txt').open('w',encoding='utf-8') as report:
+    result=unittest.TextTestRunner(stream=report,verbosity=2).run(suite)
+print((root/'artifacts/test-results.txt').read_text(encoding='utf-8'))
+sys.exit(not result.wasSuccessful())

@@ -1,0 +1,5 @@
+{% extends 'base.html' %}{% block content %}
+<h1>Журнал SQL-запросов</h1><p>Последние 200 операций. Значения параметров не сохраняются. Время включает подключение и завершение транзакции, но не запись журнала.</p>
+<div class="panel"><table><thead><tr><th>Время</th><th>Запрос</th><th>Результат</th><th>мс</th><th>Строк</th><th>SQLSTATE</th><th>Пользователь / PID</th><th>Идентификатор</th><th>SHA-256 шаблона</th></tr></thead><tbody>
+{% for e in events %}<tr><td>{{ e.occurred_at }}</td><td>{{ e.query_name }}</td><td>{{ 'Успех' if e.success else 'Ошибка' }}</td><td>{{ e.duration_ms }}</td><td>{{ e.row_count if e.row_count is not none else '—' }}</td><td>{{ e.sqlstate or '—' }}</td><td>{{ e.db_user }} / {{ e.backend_pid or '—' }}</td><td>{{ e.event_id }}</td><td>{{ e.query_hash }}</td></tr>{% else %}<tr><td colspan="9">Записей пока нет</td></tr>{% endfor %}
+</tbody></table></div>{% endblock %}

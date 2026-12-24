@@ -1,0 +1,40 @@
+local.file_match "postgres" {
+  path_targets = [{"__path__" = "/var/log/postgresql/*.json", "job" = "coursework-postgres"}]
+  sync_period = "5s"
+}
+loki.source.file "postgres" {
+  targets = local.file_match.postgres.targets
+  forward_to = [loki.process.postgres.receiver]
+}
+loki.process "postgres" {
+  stage.json {
+    expressions = {message = "message"}
+  }
+  stage.output {
+    source = "message"
+  }
+  stage.match {
+    selector = "{job=\"coursework-postgres\"} !~ \"^CONSTRAINT_EVENT \""
+    action = "drop"
+  }
+  stage.regex {
+    expression = "^CONSTRAINT_EVENT (?P<event>.*)$"
+  }
+  stage.output {
+    source = "event"
+  }
+  forward_to = [loki.write.local.receiver]
+}
+local.file_match "application" {
+  path_targets = [{"__path__" = "/var/log/coursework/sql.jsonl", "job" = "coursework-sql"}]
+  sync_period = "5s"
+}
+loki.source.file "application" {
+  targets = local.file_match.application.targets
+  forward_to = [loki.write.local.receiver]
+}
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}
