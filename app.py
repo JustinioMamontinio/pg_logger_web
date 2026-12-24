@@ -115,9 +115,14 @@ def logs():
             except ValueError:
                 abort(400, 'Invalid date')
         params.extend((value,value))
+    return render_template('logs.html', filters=filters, events=query('events_database',params))
+
+
+@app.route('/statistics')
+def statistics():
     now = datetime.now(timezone.utc)
     timeline = query('timeline', (now-timedelta(days=1),now,'hour'))
-    return render_template('logs.html', filters=filters, events=query('events_database',params),
+    return render_template('statistics.html',
         by_type=query('by_type'), by_user=query('by_user'), by_application=query('by_application'),
         by_table=query('by_table'), by_constraint=query('by_constraint'), repeated=query('repeated'),
         timeline=timeline, average=round(sum(r['error_count'] for r in timeline)/len(timeline),2) if timeline else 0)

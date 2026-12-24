@@ -9,6 +9,8 @@ root=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(root))
 config=dotenv_values(root/'.env.stand')
 login=dotenv_values(root/'.env.stand.login')
+for port_key in ('PG_PORT', 'WEB_PORT'):
+    config[port_key] = os.getenv(port_key, config[port_key])
 for key in list(os.environ):
     if key.startswith(('DB_','APP_PASSWORD')):
         del os.environ[key]

@@ -2,7 +2,9 @@ name: coursework-logger
 services:
   db:
     image: postgres:16
+    entrypoint: ["sh", "-ec", "chown postgres:postgres /var/lib/postgresql/data/log; exec docker-entrypoint.sh \"$$@\"", "--"]
     environment:
+      PGDATA: ${COURSEWORK_PGDATA:-/var/lib/postgresql/data}
       POSTGRES_DB: coursework_db
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run scripts/init_stand.py first}
@@ -15,7 +17,7 @@ services:
       - pglogs:/var/lib/postgresql/data/log
       - ./docker/init.sh:/docker-entrypoint-initdb.d/10-init.sh:ro
       - ./sql:/opt/coursework/sql:ro
-    command: ["postgres", "-c", "logging_collector=on", "-c", "log_destination=jsonlog", "-c", "log_filename=postgresql-%a.log", "-c", "log_truncate_on_rotation=on", "-c", "log_rotation_age=1d", "-c", "log_rotation_size=0", "-c", "log_min_messages=log", "-c", "log_min_error_statement=panic", "-c", "log_error_verbosity=terse", "-c", "log_parameter_max_length=0", "-c", "log_parameter_max_length_on_error=0", "-c", "log_statement=none"]
+    command: ["postgres", "-c", "logging_collector=on", "-c", "log_destination=jsonlog", "-c", "log_directory=/var/lib/postgresql/data/log", "-c", "log_filename=postgresql-%a.log", "-c", "log_truncate_on_rotation=on", "-c", "log_rotation_age=1d", "-c", "log_rotation_size=0", "-c", "log_min_messages=log", "-c", "log_min_error_statement=panic", "-c", "log_error_verbosity=terse", "-c", "log_parameter_max_length=0", "-c", "log_parameter_max_length_on_error=0", "-c", "log_statement=none"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d coursework_db"]
       interval: 3s
@@ -36,6 +38,7 @@ services:
       APP_PASSWORD_HASH: ${APP_PASSWORD_HASH:?Required}
       SQL_LOG_PATH: /app/logs/sql.jsonl
       CONNECTION_STORE: /app/state/connections.sqlite3
+      ENABLE_ELECTRONICS_DEMO: "1"
     volumes:
       - applogs:/app/logs
       - appstate:/app/state

@@ -75,7 +75,7 @@ docker compose --env-file .env.stand --profile monitoring down
 - `app_log.constraint_violation_log`: структурированные ошибки.
 - `app_log.query_log`: аудит прикладных запросов, включая чтение.
 - `app_log.errors_by_*`, `repeated_errors`, `error_timeline(from,to,unit)`: агрегаты; unit — minute/hour/day, диапазон не более 31 дня.
-- `/logs`: фильтры периода, SQLSTATE, таблицы, ограничения, пользователя и приложения. Агрегаты показаны по всему журналу, временная таблица — за последние 24 часа; это подписано в интерфейсе.
+- `/logs`: фильтры периода, SQLSTATE, таблицы, ограничения, пользователя и приложения. Вкладка «Статистика» показывает общие агрегаты и динамику за последние 24 часа.
 - Том `applogs`: `sql.jsonl`, ротация 5 МБ и 5 резервных файлов. Ошибка записи в БД журнала не меняет результат основной операции.
 - Том `pglogs`: JSON-журнал PostgreSQL; ежедневные файлы с недельным циклом.
 - Alloy читает только журнальные тома, без доступа к Docker socket. В Loki передаются серверные `CONSTRAINT_EVENT` и JSONL-аудит приложения; срок хранения Loki — 7 дней.
@@ -144,3 +144,15 @@ docker compose --env-file .env.stand exec -T db psql -U postgres -d coursework_d
 Скрипт выдаёт CRUD только на `app_data.customers` и `app_data.reservations`; `demo.inventory` получает права в 02_explorer_demo.sql. Для внешних баз права назначает их администратор, приложение само GRANT не выполняет. Интерфейс явно показывает, каких операций не разрешает текущая роль.
 
 В обоих журналах сохраняется `database_name` именно целевого соединения. При неудачном подключении используется запрошенное имя базы. В ошибках есть фильтр базы, в SQL-запросах — видимая колонка базы/пользователя; UUID, хеш и детали раскрываются отдельно без расширения таблицы.
+
+
+На вкладке «Базы и таблицы» выберите «Магазин электроники · electronics_shop» и нажмите «Подключиться». В базе есть товары в public.products и поставщики в public.suppliers. Поле supplier_id связывает товар с поставщиком. Для проверки журналирования попробуйте занятый артикул, нулевую цену или отсутствующего поставщика.
+
+При первом запуске база создаётся автоматически. Для ранее созданного тома выполните SQL и пересоздайте web-контейнер:
+
+~~~powershell
+docker compose --env-file .env.stand exec -T db psql -U postgres -d coursework_db -v ON_ERROR_STOP=1 -f /opt/coursework/sql/04_electronics_shop.sql
+docker compose --env-file .env.stand up -d --build --wait web
+~~~
+
+[Памятка по Grafana Loki](LOKI.md)

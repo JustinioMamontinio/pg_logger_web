@@ -8,13 +8,16 @@ import connections
 
 def profiles():
     result = {'default': {'label': 'Основная база', **db.db_config()}}
+    if os.getenv('ENABLE_ELECTRONICS_DEMO') == '1':
+        result['electronics_demo'] = {**db.db_config(), 'label': 'Магазин электроники',
+                                      'dbname': 'electronics_shop'}
     path = os.getenv('DB_PROFILES_FILE')
     if path:
         with open(path, encoding='utf-8') as source:
             configured = json.load(source)
         for name, settings in configured.items():
-            if name == 'default':
-                raise ValueError('default is reserved')
+            if name in result:
+                raise ValueError('Connection profile name is reserved')
             allowed = {'label','host','port','dbname','user','password','sslmode','sslrootcert'}
             if set(settings) - allowed:
                 raise ValueError('Unsupported connection setting')
