@@ -1,4 +1,4 @@
-{% extends 'base.html' %}{% block content %}
+{% extends 'base.html' %}{% block body_class %}wide-page error-log{% endblock %}{% block content %}
 <h1>Журнал ошибок</h1>
 <form method="get" class="panel filters">
 {% for key,label in [('since','С (UTC)'),('until','До (UTC, не включая)'),('sqlstate','SQLSTATE'),('table','Таблица'),('constraint','Ограничение'),('user','Пользователь БД'),('application','Приложение')] %}
