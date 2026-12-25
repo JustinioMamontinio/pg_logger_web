@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS public.products (
     supplier_id bigint NOT NULL REFERENCES public.suppliers(id) ON DELETE RESTRICT
 );
 
--- Seed once, including when the setup script is rerun against an existing volume.
+-- Добавляем стартовые данные один раз. При повторном запуске сохраняем изменения пользователя.
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT FROM pg_description

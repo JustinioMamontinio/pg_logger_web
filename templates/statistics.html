@@ -1,8 +1,42 @@
-{% extends 'base.html' %}{% block body_class %}wide-page error-log{% endblock %}{% block content %}
+{% extends 'base.html' %}
+{% block body_class %}wide-page journal{% endblock %}
+{% block content %}
 <h1>Статистика</h1>
 <section class="stats">
-{% for title,rows,key in [('По типам',by_type,'error_type'),('По пользователям',by_user,'db_user'),('По приложениям',by_application,'application_name'),('По таблицам и операциям',by_table,'table_name'),('По ограничениям',by_constraint,'constraint_name')] %}
-<div class="panel"><h2>{{ title }}</h2>{% for r in rows %}<p>{{ r[key] or 'Без имени' }} {{ r.operation or '' }}: <b>{{ r.error_count }}</b>{% if r.percent is defined %} ({{ r.percent }}%){% endif %}</p>{% else %}<p>Ошибок пока нет</p>{% endfor %}</div>{% endfor %}
-<div class="panel"><h2>Повторяющиеся события</h2>{% for r in repeated %}<p>{{ r.sqlstate }} / {{ r.constraint_name or '—' }}: {{ r.error_count }}<br><small>{{ r.query_hash }}</small></p>{% else %}<p>Повторов нет</p>{% endfor %}</div>
-<div class="panel"><h2>Последние 24 часа</h2><p>Среднее за часовой интервал: {{ average }} (включая неполные граничные интервалы)</p><table><tr><th>UTC</th><th>Ошибок</th><th>Пользователей</th></tr>{% for r in timeline %}<tr><td>{{ r.bucket }}</td><td>{{ r.error_count }}</td><td>{{ r.unique_users }}</td></tr>{% endfor %}</table></div>
-</section>{% endblock %}
+  {% for title, rows, key in groups %}
+  <div class="panel">
+    <h2>{{ title }}</h2>
+    {% for row in rows %}
+    <p>
+      {{ row[key] or 'Без имени' }} {{ row.operation or '' }}: <b>{{ row.error_count }}</b>
+      {% if row.percent is defined %} ({{ row.percent }}%){% endif %}
+    </p>
+    {% else %}
+    <p>Ошибок пока нет</p>
+    {% endfor %}
+  </div>
+  {% endfor %}
+
+  <div class="panel">
+    <h2>Повторяющиеся события</h2>
+    {% for row in repeated %}
+    <p>{{ row.sqlstate }} / {{ row.constraint_name or '—' }}: {{ row.error_count }}<br><small>{{ row.query_hash }}</small></p>
+    {% else %}
+    <p>Повторов нет</p>
+    {% endfor %}
+  </div>
+
+  <div class="panel">
+    <h2>Последние 24 часа</h2>
+    <p>Среднее за часовой интервал: {{ average }} (включая неполные граничные интервалы)</p>
+    <table>
+      <thead><tr><th>UTC</th><th>Ошибок</th><th>Пользователей</th></tr></thead>
+      <tbody>
+        {% for row in timeline %}
+        <tr><td>{{ row.bucket }}</td><td>{{ row.error_count }}</td><td>{{ row.unique_users }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}

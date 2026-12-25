@@ -1,5 +1,5 @@
--- Execute in the target database as administrator after 00_roles.sql.
--- This script is repeatable and does not create/drop the database.
+-- Выполните в целевой базе от имени администратора после 00_roles.sql.
+-- Скрипт можно выполнять повторно, он не создаёт и не удаляет базу.
 BEGIN;
 CREATE SCHEMA IF NOT EXISTS app_data;
 CREATE SCHEMA IF NOT EXISTS app_log;
@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS app_data.reservations (
  slot TSRANGE NOT NULL,
  EXCLUDE USING gist (slot WITH &&)
 );
--- Reservations are a constraint test fixture but still obey ownership on reads/writes.
+-- Таблица бронирований проверяет ограничения и учитывает владельца при чтении и записи.
 ALTER TABLE app_data.reservations ADD COLUMN IF NOT EXISTS owner_role TEXT NOT NULL DEFAULT session_user;
 CREATE UNIQUE INDEX IF NOT EXISTS customers_id_owner_key ON app_data.customers(id,owner_role);
 DO $$ BEGIN
@@ -105,8 +105,8 @@ RETURNS TEXT LANGUAGE sql IMMUTABLE AS $$
  ELSE CASE WHEN p_state LIKE 'P%' THEN 'PL/pgSQL' ELSE 'UNKNOWN' END END
 $$;
 
--- Raw diagnostic strings may contain entire rows, SQL literals and credentials.
--- Keep standardized messages and structural stack frames only.
+-- Исходная диагностика может содержать целые строки, литералы SQL и учётные данные.
+-- Сохраняем стандартное сообщение и названия функций из стека вызовов.
 CREATE OR REPLACE FUNCTION app_log.capture_error(
  p_state TEXT, p_message TEXT, p_detail TEXT, p_hint TEXT, p_constraint TEXT,
  p_table TEXT, p_context TEXT, p_operation TEXT, p_role TEXT
@@ -132,35 +132,26 @@ BEGIN
  'hint_text',CASE WHEN coalesce(p_hint,'') <> '' THEN '[REDACTED]' END,
  'exception_context',left(frames,2000), 'query_hash',nullif(current_setting('app.query_hash',true),''),
  'safe_context', app_log.redact_context(jsonb_build_object('values_saved',false,'source','PLpgSQL')));
- -- Independent of transaction rollback; exactly one event per failed action.
+ -- Пишем одно серверное событие на отказ. Откат транзакции его не удаляет.
  RAISE LOG 'CONSTRAINT_EVENT %', e::text;
  RETURN e;
 END $$;
 
 CREATE OR REPLACE FUNCTION app_data.check_customer_email()
 RETURNS TRIGGER LANGUAGE plpgsql SET search_path = pg_catalog AS $$
-DECLARE v_state TEXT; v_message TEXT; v_detail TEXT; v_hint TEXT;
- v_constraint TEXT; v_table TEXT; v_context TEXT; e JSONB;
 BEGIN
  IF lower(split_part(NEW.email,'@',2)) = 'example.invalid' THEN
   RAISE EXCEPTION USING ERRCODE='P1001', MESSAGE='Email domain is not allowed',
    CONSTRAINT='customer_email_domain', TABLE='customers';
  END IF;
  RETURN NEW;
-EXCEPTION WHEN OTHERS THEN
- GET STACKED DIAGNOSTICS v_state=RETURNED_SQLSTATE,v_message=MESSAGE_TEXT,
-  v_detail=PG_EXCEPTION_DETAIL,v_hint=PG_EXCEPTION_HINT,v_constraint=CONSTRAINT_NAME,
-  v_table=TABLE_NAME,v_context=PG_EXCEPTION_CONTEXT;
- e := app_log.capture_error(v_state,v_message,v_detail,v_hint,v_constraint,v_table,v_context,TG_OP,current_user);
- RAISE EXCEPTION USING ERRCODE=v_state,MESSAGE=e->>'message_text',DETAIL=e::text,
-  TABLE=coalesce(e->>'table_name',''),CONSTRAINT=coalesce(e->>'constraint_name','');
 END $$;
 DROP TRIGGER IF EXISTS trg_check_customer_email ON app_data.customers;
 CREATE TRIGGER trg_check_customer_email BEFORE INSERT OR UPDATE OF email ON app_data.customers
  FOR EACH ROW EXECUTE FUNCTION app_data.check_customer_email();
 
--- Only named operations and typed parameters; never arbitrary dynamic SQL.
--- Owner is a NOLOGIN, non-table-owner role WITHOUT BYPASSRLS.
+-- Допускаются только предусмотренные операции и типизированные параметры.
+-- Владелец функции не владеет таблицами и не имеет прав LOGIN или BYPASSRLS.
 CREATE OR REPLACE FUNCTION app_data.execute_action(p_action TEXT, p_data JSONB)
 RETURNS BIGINT LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, app_data, app_log AS $$
@@ -180,7 +171,6 @@ BEGIN
   DELETE FROM app_data.customers WHERE id=(p_data->>'id')::bigint RETURNING id INTO v_id;
   IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE='P0002',MESSAGE='Customer not found'; END IF;
  WHEN 'RESERVE' THEN
-  -- Verify visibility separately, while preserving the FK failure for missing IDs.
   INSERT INTO app_data.reservations(customer_id,slot)
    VALUES((p_data->>'customer_id')::bigint,(p_data->>'slot')::tsrange) RETURNING id INTO v_id;
  WHEN 'BATCH' THEN
@@ -193,14 +183,9 @@ EXCEPTION WHEN OTHERS THEN
  GET STACKED DIAGNOSTICS v_state=RETURNED_SQLSTATE, v_message=MESSAGE_TEXT,
   v_detail=PG_EXCEPTION_DETAIL, v_hint=PG_EXCEPTION_HINT, v_constraint=CONSTRAINT_NAME,
   v_table=TABLE_NAME, v_context=PG_EXCEPTION_CONTEXT;
- IF v_state='P1001' AND v_constraint='customer_email_domain' THEN
-  -- The known trigger already emitted a sanitized event. Do not emit it twice.
-  e := v_detail::jsonb;
- ELSE
-  e := app_log.capture_error(v_state,v_message,v_detail,v_hint,v_constraint,v_table,v_context,
-   CASE WHEN p_action IN ('INSERT','UPDATE','DELETE','RESERVE','BATCH') THEN p_action ELSE 'UNKNOWN' END,current_user);
- END IF;
- -- Preserve SQLSTATE and identifiers, replace unsafe free text before server/client logging.
+ e := app_log.capture_error(v_state,v_message,v_detail,v_hint,v_constraint,v_table,v_context,
+  CASE WHEN p_action IN ('INSERT','UPDATE','DELETE','RESERVE','BATCH') THEN p_action ELSE 'UNKNOWN' END,current_user);
+ -- Сохраняем SQLSTATE и идентификаторы, заменяем исходные подробности безопасной диагностикой.
  RAISE EXCEPTION USING ERRCODE=v_state, MESSAGE=e->>'message_text', DETAIL=e::text,
   TABLE=coalesce(e->>'table_name',''), CONSTRAINT=coalesce(e->>'constraint_name','');
 END $$;
@@ -219,7 +204,7 @@ BEGIN
  PERFORM app_data.execute_action('BATCH',jsonb_build_object('full_name',p_name,'email',p_email,'second_name',p_second_name,'second_email',p_second_email));
 END $$;
 
--- Separate logger connection commits this after the application transaction is rolled back.
+-- Отдельное соединение фиксирует запись журнала после отката прикладной транзакции.
 CREATE OR REPLACE FUNCTION app_log.persist_event(p_event JSONB)
 RETURNS VOID LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, app_log AS $$
  INSERT INTO app_log.constraint_violation_log SELECT r.*
@@ -240,8 +225,6 @@ CREATE OR REPLACE VIEW app_log.errors_by_application AS
  SELECT application_name,count(*) AS error_count FROM app_log.constraint_violation_log GROUP BY application_name;
 CREATE OR REPLACE VIEW app_log.errors_by_table AS
  SELECT table_name,operation,count(*) AS error_count FROM app_log.constraint_violation_log GROUP BY table_name,operation;
-CREATE OR REPLACE VIEW app_log.errors_by_day AS
- SELECT date_trunc('day',occurred_at) AS day,count(*) AS error_count FROM app_log.constraint_violation_log GROUP BY 1;
 CREATE OR REPLACE VIEW app_log.errors_by_constraint AS
  SELECT constraint_name,sqlstate,count(*) AS error_count,
   round(100.0*count(*)/nullif(sum(count(*)) OVER (),0),2) AS percent

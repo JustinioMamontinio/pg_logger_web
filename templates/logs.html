@@ -1,10 +1,57 @@
-{% extends 'base.html' %}{% block body_class %}wide-page error-log{% endblock %}{% block content %}
+{% extends 'base.html' %}
+{% block body_class %}wide-page journal{% endblock %}
+{% block content %}
 <h1>Журнал ошибок</h1>
+
 <form method="get" class="panel filters">
-{% for key,label in [('since','С (UTC)'),('until','До (UTC, не включая)'),('sqlstate','SQLSTATE'),('table','Таблица'),('constraint','Ограничение'),('user','Пользователь БД'),('application','Приложение'),('database','База данных')] %}
-<label>{{ label }}<input name="{{ key }}" value="{{ filters[key] }}" {% if key in ['since','until'] %}type="datetime-local"{% endif %}></label>{% endfor %}
-<button>Найти</button></form>
-<div class="panel"><h2>Последние события (до 200)</h2><table><thead><tr><th>Время</th><th>Источник / роль</th><th>Таблица / операция</th><th>Тип</th><th>SQLSTATE / ограничение</th><th>Диагностика</th></tr></thead><tbody>
-{% for e in events %}<tr><td>{{ e.occurred_at }}</td><td>{{ e.database_name }}<br>{{ e.db_user }}<br>{{ e.db_role }}</td><td>{{ e.table_name }} / {{ e.operation }}</td><td>{{ e.error_type }}</td><td>{{ e.sqlstate }}<br>{{ e.constraint_name or '—' }}</td><td><details><summary>{{ e.message_text }}</summary><dl>{% for key in ['event_id','database_name','session_id','backend_pid','client_address','application_name','detail_text','hint_text','exception_context','query_hash'] %}<dt>{{ key }}</dt><dd>{{ e[key] or '—' }}</dd>{% endfor %}</dl></details></td></tr>{% else %}<tr><td colspan="6">Записей пока нет</td></tr>{% endfor %}
-</tbody></table></div>
+  {% for key, label, input_type in fields %}
+  <label>
+    {{ label }}
+    <input name="{{ key }}" type="{{ input_type }}" value="{{ filters[key] }}">
+  </label>
+  {% endfor %}
+  <button>Найти</button>
+</form>
+
+<div class="panel">
+  <h2>Последние события (до 200)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Время</th>
+        <th>Источник / роль</th>
+        <th>Таблица / операция</th>
+        <th>Тип</th>
+        <th>SQLSTATE / ограничение</th>
+        <th>Диагностика</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for event in events %}
+      <tr>
+        <td>{{ event.occurred_at }}</td>
+        <td>{{ event.database_name }}<br>{{ event.db_user }}<br>{{ event.db_role }}</td>
+        <td>{{ event.table_name or '—' }} / {{ event.operation }}</td>
+        <td>{{ event.error_type }}</td>
+        <td>{{ event.sqlstate }}<br>{{ event.constraint_name or '—' }}</td>
+        <td>
+          <details>
+            <summary>{{ event.message_text }}</summary>
+            <dl>
+              {% for key in ['event_id', 'database_name', 'session_id', 'backend_pid',
+                             'client_address', 'application_name', 'detail_text',
+                             'hint_text', 'exception_context', 'query_hash'] %}
+              <dt>{{ key }}</dt>
+              <dd>{{ event[key] or '—' }}</dd>
+              {% endfor %}
+            </dl>
+          </details>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6">Записей пока нет</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
 {% endblock %}

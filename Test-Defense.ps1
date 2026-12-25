@@ -14,7 +14,7 @@ try {
     & ..\.venv\Scripts\python.exe scripts/test_stand.py
     if ($LASTEXITCODE -ne 0) { throw 'Integration tests failed. See artifacts/test-results.txt.' }
 } finally {
-    # Only remove the volumes belonging to the unique project created above.
+    # Удаляем только тома временного проекта, созданного этим сценарием.
     docker compose -p $project --env-file .env.stand down --volumes
     foreach ($name in $saved.Keys) {
         [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process')

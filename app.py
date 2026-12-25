@@ -1,29 +1,45 @@
 import hmac
 import os
-import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import psycopg
 from dotenv import load_dotenv
-from flask import Flask, abort, render_template, request, redirect, url_for, session, flash, jsonify
+from flask import (
+    Flask,
+    abort,
+    flash,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
+from itsdangerous import BadSignature, URLSafeTimedSerializer
 from werkzeug.security import check_password_hash, generate_password_hash
+
+import connections
 import db
 import explorer
-import connections
-from itsdangerous import URLSafeTimedSerializer, BadSignature
 
 load_dotenv(Path(__file__).with_name('.env'))
 app = Flask(__name__)
 app.secret_key = os.getenv('FLASK_SECRET_KEY') or secrets.token_hex(32)
-app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax',
-                  SESSION_COOKIE_SECURE=os.getenv('COOKIE_SECURE') == 'true', MAX_CONTENT_LENGTH=16384)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    SESSION_COOKIE_SECURE=os.getenv('COOKIE_SECURE') == 'true',
+    MAX_CONTENT_LENGTH=16384,
+)
 APP_USERNAME = os.getenv('APP_USERNAME', 'admin')
 APP_PASSWORD_HASH = os.getenv('APP_PASSWORD_HASH', '')
 if not APP_PASSWORD_HASH and os.getenv('APP_PASSWORD'):
-    # Compatibility with existing local .env; new stand stores only the hash.
-    APP_PASSWORD_HASH = generate_password_hash(os.environ['APP_PASSWORD'], method='pbkdf2:sha256')
+    # Для старого локального .env поддерживается пароль, новый стенд хранит только хеш.
+    APP_PASSWORD_HASH = generate_password_hash(
+        os.environ['APP_PASSWORD'], method='pbkdf2:sha256'
+    )
 
 
 def csrf_token():
@@ -37,11 +53,15 @@ app.jinja_env.globals['csrf_token'] = csrf_token
 
 @app.before_request
 def protect_request():
-    if request.endpoint not in ('login', 'static', 'health') and not session.get('logged_in'):
+    if request.endpoint not in ('login', 'static', 'health') and not session.get(
+        'logged_in'
+    ):
         return redirect(url_for('login'))
     if request.method == 'POST':
         expected = session.get('csrf', '')
-        if not expected or not hmac.compare_digest(expected, request.form.get('csrf_token', '')):
+        if not expected or not hmac.compare_digest(
+            expected, request.form.get('csrf_token', '')
+        ):
             abort(400, 'Invalid CSRF token')
 
 
@@ -49,7 +69,9 @@ def protect_request():
 def security_headers(response):
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['X-Frame-Options'] = 'DENY'
-    response.headers['Content-Security-Policy'] = "default-src 'self'; frame-ancestors 'none'; form-action 'self'"
+    response.headers['Content-Security-Policy'] = (
+        "default-src 'self'; frame-ancestors 'none'; form-action 'self'"
+    )
     response.headers['Cache-Control'] = 'no-store'
     return response
 
@@ -60,9 +82,12 @@ def query(name, params=()):
 
 @app.errorhandler(psycopg.Error)
 def database_error(exc):
-    # Raw exception strings/tracebacks may disclose SQL parameter values.
+    # Текст исключения и стек вызовов могут раскрыть значения SQL-параметров.
     app.logger.error('Database request failed: sqlstate=%s', exc.sqlstate or '08000')
-    return render_template('error.html', message='База данных временно недоступна или запрос отклонён. Повторите попытку.'), 503
+    return render_template(
+        'error.html',
+        message='База данных временно недоступна или запрос отклонён. Повторите попытку.',
+    ), 503
 
 
 @app.route('/health')
@@ -80,9 +105,13 @@ def health():
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     if request.method == 'POST':
-        if request.form.get('username') == APP_USERNAME and APP_PASSWORD_HASH and check_password_hash(APP_PASSWORD_HASH, request.form.get('password','')):
+        if (
+            request.form.get('username') == APP_USERNAME
+            and APP_PASSWORD_HASH
+            and check_password_hash(APP_PASSWORD_HASH, request.form.get('password', ''))
+        ):
             session.clear()
-            session.update(logged_in=True, username=APP_USERNAME, session_id=secrets.token_hex(16))
+            session.update(logged_in=True, session_id=secrets.token_hex(16))
             return redirect(url_for('browse'))
         flash('Неверный логин или пароль', 'error')
     return render_template('login.html')
@@ -99,33 +128,64 @@ def index():
     return redirect(url_for('browse'))
 
 
+LOG_FILTERS = (
+    ('since', 'С (UTC)', 'datetime-local'),
+    ('until', 'До (UTC, не включая)', 'datetime-local'),
+    ('sqlstate', 'SQLSTATE', 'text'),
+    ('table', 'Таблица', 'text'),
+    ('constraint', 'Ограничение', 'text'),
+    ('user', 'Пользователь БД', 'text'),
+    ('application', 'Приложение', 'text'),
+    ('database', 'База данных', 'text'),
+)
+
+STATISTICS_GROUPS = (
+    ('По типам', 'by_type', 'error_type'),
+    ('По пользователям', 'by_user', 'db_user'),
+    ('По приложениям', 'by_application', 'application_name'),
+    ('По таблицам и операциям', 'by_table', 'table_name'),
+    ('По ограничениям', 'by_constraint', 'constraint_name'),
+)
+
+
 @app.route('/logs')
 def logs():
-    fields = ('since','until','sqlstate','table','constraint','user','application','database')
-    filters = {key:request.args.get(key,'').strip() for key in fields}
-    params = []
-    for key in fields:
-        value = filters[key] or None
-        if key in ('since','until') and value:
-            try:
-                parsed = datetime.fromisoformat(value)
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=timezone.utc)
-                value = parsed.isoformat()
-            except ValueError:
-                abort(400, 'Invalid date')
-        params.extend((value,value))
-    return render_template('logs.html', filters=filters, events=query('events_database',params))
+    filters = {key: request.args.get(key, '').strip() for key, _, _ in LOG_FILTERS}
+    params = {key: value or None for key, value in filters.items()}
+    for key in ('since', 'until'):
+        if not params[key]:
+            continue
+        try:
+            date = datetime.fromisoformat(params[key])
+        except ValueError:
+            abort(400, 'Invalid date')
+        params[key] = date if date.tzinfo else date.replace(tzinfo=timezone.utc)
+
+    return render_template(
+        'logs.html',
+        fields=LOG_FILTERS,
+        filters=filters,
+        events=query('events', params),
+    )
 
 
 @app.route('/statistics')
 def statistics():
     now = datetime.now(timezone.utc)
-    timeline = query('timeline', (now-timedelta(days=1),now,'hour'))
-    return render_template('statistics.html',
-        by_type=query('by_type'), by_user=query('by_user'), by_application=query('by_application'),
-        by_table=query('by_table'), by_constraint=query('by_constraint'), repeated=query('repeated'),
-        timeline=timeline, average=round(sum(r['error_count'] for r in timeline)/len(timeline),2) if timeline else 0)
+    timeline = query('timeline', (now - timedelta(days=1), now, 'hour'))
+    average = (
+        round(sum(row['error_count'] for row in timeline) / len(timeline), 2)
+        if timeline
+        else 0
+    )
+    groups = [(title, query(name), key) for title, name, key in STATISTICS_GROUPS]
+    return render_template(
+        'statistics.html',
+        groups=groups,
+        repeated=query('repeated'),
+        timeline=timeline,
+        average=average,
+    )
 
 
 @app.route('/queries')
@@ -133,27 +193,50 @@ def queries():
     return render_template('queries.html', events=query('queries'))
 
 
-@app.route('/connections/add', methods=['GET','POST'])
+@app.route('/connections/add', methods=['GET', 'POST'])
 def add_connection():
     if request.method == 'POST':
         try:
             settings = connections.validate(request.form)
-            target = {k:v for k,v in settings.items() if k != 'label'}
-            target.update(application_name='coursework_connection_check',connect_timeout=3,
-                          options='-c statement_timeout=5000')
-            db.execute_statement('connection.check','SELECT',
-                'SELECT current_database() AS database_name', config=target,
-                session_id=session.get('session_id'))
+            target = {k: v for k, v in settings.items() if k != 'label'}
+            target.update(
+                application_name='coursework_connection_check',
+                connect_timeout=3,
+                options='-c statement_timeout=5000',
+            )
+            db.execute_statement(
+                'connection.check',
+                'SELECT',
+                'SELECT current_database() AS database_name',
+                config=target,
+                session_id=session.get('session_id'),
+            )
             profile = connections.save(settings)
-            flash('Подключение проверено и сохранено.','success')
-            return redirect(url_for('browse',profile=profile))
+            flash('Подключение проверено и сохранено.', 'success')
+            return redirect(url_for('browse', profile=profile))
         except ValueError as exc:
-            flash(str(exc),'error')
+            flash(str(exc), 'error')
         except psycopg.Error:
-            flash('Не удалось подключиться. Проверьте сервер, порт, базу, пользователя, пароль и режим SSL.','error')
+            flash(
+                'Не удалось подключиться. Проверьте сервер, порт, базу, пользователя, пароль и режим SSL.',
+                'error',
+            )
         except OSError:
-            flash('Не удалось сохранить подключение в серверное хранилище.','error')
+            flash('Не удалось сохранить подключение в серверное хранилище.', 'error')
     return render_template('connection_form.html')
+
+
+# Токен строки действует только для выбранной таблицы в текущем сеансе.
+row_signer = URLSafeTimedSerializer(app.secret_key, salt='row')
+
+
+def row_context(profile, schema, table):
+    return {
+        'profile': profile,
+        'schema': schema,
+        'table': table,
+        'session_id': session.get('session_id'),
+    }
 
 
 @app.route('/data')
@@ -162,88 +245,133 @@ def browse():
     profile = request.args.get('profile', 'default')
     if profile not in profiles:
         abort(404)
-    sid=session.get('session_id')
-    tables=explorer.tables(profile,sid)
-    schema=request.args.get('schema')
-    table=request.args.get('table')
-    info=None
-    records=[]
-    page=request.args.get('page',0,type=int)
+
+    page = request.args.get('page', 0, type=int)
     if not 0 <= page <= 100000:
         abort(400)
-    more=False
+    target = explorer.config(profiles[profile])
+    sid = session.get('session_id')
+    tables = explorer.tables(target, sid)
+    schema, table = request.args.get('schema'), request.args.get('table')
+
+    info, records, more = None, [], False
     if schema and table:
         try:
-            info=explorer.metadata(profile,schema,table,sid)
+            info = explorer.metadata(target, schema, table, sid, available=tables)
         except LookupError:
             abort(404)
-        records=explorer.rows(profile,info,page,sid)
-        more=len(records)>50
-        records=records[:50]
-        signer=URLSafeTimedSerializer(app.secret_key,salt='row')
-        for row in records:
-            if info['editable']:
-                row_token=signer.dumps({'profile':profile,'schema':schema,'table':table,
-                    'key':{k:row[k] for k in info['keys']},'version':row[info['version_alias']],
-                    'session_id':sid})
-                row[info['token_alias']]=row_token
-    return render_template('data.html',profiles=profiles,profile=profile,tables=tables,
-                           info=info,records=records,page=page,more=more)
+        records = explorer.rows(target, info, page, sid)
+        more = len(records) > explorer.PAGE_SIZE
+        records = records[: explorer.PAGE_SIZE]
+        if info['editable']:
+            context = row_context(profile, schema, table)
+            for row in records:
+                row[info['token_alias']] = row_signer.dumps(
+                    {
+                        **context,
+                        'key': {key: row[key] for key in info['keys']},
+                        'version': row[info['version_alias']],
+                    }
+                )
+
+    profile_labels = {
+        key: f"{settings.get('label', key)} · {settings['dbname']}"
+        for key, settings in profiles.items()
+    }
+    return render_template(
+        'data.html',
+        profiles=profile_labels,
+        profile=profile,
+        tables=tables,
+        info=info,
+        records=records,
+        page=page,
+        page_size=explorer.PAGE_SIZE,
+        more=more,
+    )
 
 
-@app.route('/data/change',methods=['GET','POST'])
-def change_row():
-    args=request.form if request.method=='POST' else request.args
-    profile=args.get('profile','default')
-    schema=args.get('schema','')
-    table=args.get('table','')
-    action=args.get('action','INSERT')
-    if profile not in explorer.profiles() or action not in ('INSERT','UPDATE','DELETE'):
-        abort(400)
-    sid=session.get('session_id')
+def read_row_identity(token, context):
     try:
-        info=explorer.metadata(profile,schema,table,sid)
+        identity = row_signer.loads(token, max_age=3600)
+    except BadSignature:
+        abort(400, 'Row selection expired; reload table')
+    if any(identity.get(key) != value for key, value in context.items()):
+        abort(400)
+    return identity['key'], identity['version']
+
+
+def form_values(form, columns):
+    values = {}
+    for index, column in enumerate(columns):
+        mode = form.get(f'mode_{index}', 'omit')
+        if mode == 'value':
+            values[column['name']] = form.get(f'value_{index}', '')
+        elif mode == 'null':
+            values[column['name']] = None
+        elif mode != 'omit':
+            abort(400)
+    return values
+
+
+@app.route('/data/change', methods=['GET', 'POST'])
+def change_row():
+    args = request.form if request.method == 'POST' else request.args
+    profile = args.get('profile', 'default')
+    schema, table = args.get('schema', ''), args.get('table', '')
+    action = args.get('action', 'INSERT')
+    profiles = explorer.profiles()
+    if profile not in profiles or action not in explorer.WRITE_ACTIONS:
+        abort(400)
+
+    target = explorer.config(profiles[profile])
+    sid = session.get('session_id')
+    try:
+        info = explorer.metadata(target, schema, table, sid)
     except LookupError:
         abort(404)
-    token=args.get('token','')
-    identity=None
-    initial={}
-    if action!='INSERT':
-        try:
-            identity=URLSafeTimedSerializer(app.secret_key,salt='row').loads(token,max_age=3600)
-        except BadSignature:
-            abort(400,'Row selection expired; reload table')
-        if any(identity.get(k)!=v for k,v in dict(profile=profile,schema=schema,table=table,session_id=sid).items()):
-            abort(400)
-        if request.method=='GET':
-            # Parameterized lookup rather than searching a single page.
-            from psycopg import sql
-            statement=sql.SQL('SELECT {} FROM {} WHERE {}').format(
-                sql.SQL(',').join(sql.SQL('{}::text AS {}').format(sql.Identifier(c['name']),sql.Identifier(c['name'])) for c in info['columns']),
-                sql.Identifier(schema,table),
-                explorer.identity_where(info))
-            found=explorer.run(profile,'row',statement,[identity['key'][k] for k in info['keys']],sid=sid)
-            if not found:
+    if not info['editable']:
+        abort(403)
+
+    token = args.get('token', '')
+    key, version = None, None
+    initial = {}
+    if action != 'INSERT':
+        key, version = read_row_identity(token, row_context(profile, schema, table))
+        if request.method == 'GET':
+            initial = explorer.read_row(target, info, key, version, sid)
+            if initial is None:
                 abort(404)
-            initial=found[0]
-    if request.method=='POST':
-        values={}
-        for i,c in enumerate(info['columns']):
-            mode=args.get('mode_'+str(i),'omit')
-            if mode not in ('omit','null','value'):
-                abort(400)
-            if mode!='omit':
-                values[c['name']]=None if mode=='null' else args.get('value_'+str(i),'')
+
+    if request.method == 'POST':
+        values = {} if action == 'DELETE' else form_values(args, info['columns'])
         try:
-            explorer.mutate(profile,info,action,values,identity['key'] if identity else None,
-                            identity['version'] if identity else None,sid)
-            flash('Операция выполнена','success')
-            return redirect(url_for('browse',profile=profile,schema=schema,table=table))
+            explorer.mutate(target, info, action, values, key, version, sid)
         except ValueError:
-            flash('Выбраны недоступные поля или операция. Обновите структуру таблицы.','error')
+            flash(
+                'Выбраны недоступные поля или операция. Обновите структуру таблицы.',
+                'error',
+            )
         except psycopg.Error as exc:
-            flash('Операция отклонена: '+(exc.sqlstate or '08000')+'. При конфликте изменений обновите таблицу. Событие передано в журнал.','error')
-    return render_template('row_form.html',profile=profile,info=info,action=action,token=token,initial=initial)
+            state = exc.sqlstate or '08000'
+            flash(
+                f'Операция отклонена: {state}. При конфликте изменений обновите таблицу. '
+                'Событие передано в журнал.',
+                'error',
+            )
+        else:
+            flash('Операция выполнена', 'success')
+            return redirect(
+                url_for('browse', profile=profile, schema=schema, table=table)
+            )
+    return render_template(
+        'row_form.html',
+        profile=profile,
+        info=info,
+        action=action,
+        token=token,
+        initial=initial,
+    )
 
 
 if __name__ == '__main__':

@@ -1,4 +1,4 @@
--- Optional example: demonstrates generic CRUD without customer-specific fields/functions.
+-- Пример добавления, чтения, изменения и удаления в таблице с составным ключом.
 BEGIN;
 CREATE SCHEMA IF NOT EXISTS demo;
 CREATE TABLE IF NOT EXISTS demo.inventory (

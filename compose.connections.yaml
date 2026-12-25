@@ -1,4 +1,4 @@
-# Optional override: copy connections.example.json to connections.json first.
+# Дополнительные настройки. Сначала скопируйте connections.example.json в connections.json.
 services:
   web:
     environment:

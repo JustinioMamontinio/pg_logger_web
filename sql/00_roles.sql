@@ -1,4 +1,4 @@
--- psql variables are quoted as SQL literals, never interpolated into raw SQL.
+-- psql подставляет переменные как экранированные строковые значения SQL.
 DO $$ BEGIN CREATE ROLE coursework_app LOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN CREATE ROLE coursework_logger LOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 DO $$ BEGIN CREATE ROLE coursework_executor NOLOGIN NOSUPERUSER NOBYPASSRLS; EXCEPTION WHEN duplicate_object THEN NULL; END $$;

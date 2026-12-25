@@ -7,9 +7,9 @@ services:
       PGDATA: ${COURSEWORK_PGDATA:-/var/lib/postgresql/data}
       POSTGRES_DB: coursework_db
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run scripts/init_stand.py first}
-      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?Required}
-      LOG_DB_PASSWORD: ${LOG_DB_PASSWORD:?Required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Сначала запустите scripts/init_stand.py}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?Задайте пароль роли приложения}
+      LOG_DB_PASSWORD: ${LOG_DB_PASSWORD:?Задайте пароль роли журнала}
     ports:
       - "127.0.0.1:${PG_PORT:-15432}:5432"
     volumes:
@@ -33,9 +33,9 @@ services:
       DB_PASSWORD: ${APP_DB_PASSWORD}
       DB_LOG_USER: coursework_logger
       DB_LOG_PASSWORD: ${LOG_DB_PASSWORD}
-      FLASK_SECRET_KEY: ${FLASK_SECRET_KEY:?Required}
+      FLASK_SECRET_KEY: ${FLASK_SECRET_KEY:?Задайте ключ подписи сессий}
       APP_USERNAME: admin
-      APP_PASSWORD_HASH: ${APP_PASSWORD_HASH:?Required}
+      APP_PASSWORD_HASH: ${APP_PASSWORD_HASH:?Задайте хеш пароля веб-входа}
       SQL_LOG_PATH: /app/logs/sql.jsonl
       CONNECTION_STORE: /app/state/connections.sqlite3
       ENABLE_ELECTRONICS_DEMO: "1"
@@ -73,6 +73,23 @@ services:
     depends_on:
       - loki
       - db
+  grafana:
+    image: grafana/grafana:13.4.1
+    profiles: [monitoring]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3001}:3000"
+    volumes:
+      - grafanadata:/var/lib/grafana
+      - ./monitoring/grafana/loki.yaml:/etc/grafana/provisioning/datasources/loki.yaml:ro
+    depends_on:
+      - loki
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
 volumes:
   appstate:
   pgdata:
@@ -80,3 +97,4 @@ volumes:
   applogs:
   lokidata:
   alloydata:
+  grafanadata:

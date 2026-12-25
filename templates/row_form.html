@@ -1,9 +1,57 @@
-{% extends 'base.html' %}{% block body_class %}wide-page{% endblock %}{% block content %}
-<h1>{{ {'INSERT':'Новая запись','UPDATE':'Изменение записи','DELETE':'Подтверждение удаления'}[action] }}</h1><p>{{ info.schema }}.{{ info.name }}</p>
-<form method="post" class="panel"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% for key,value in [('profile',profile),('schema',info.schema),('table',info.name),('action',action),('token',token)] %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}
-{% if action=='DELETE' %}<p>Будет удалена одна выбранная запись. Связанные записи обрабатываются согласно внешним ключам базы (включая ON DELETE CASCADE).</p><dl>{% for key,value in initial.items() %}<dt>{{ key }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>
-{% else %}<p>«Не передавать» использует DEFAULT при добавлении и сохраняет прежнее значение при изменении. Пустая строка и NULL различаются. Даты и время — UTC.</p>
-{% for c in info.columns %}{% set i=loop.index0 %}{% if not c.identity and not c.generated and (c.can_insert if action=='INSERT' else c.can_update) %}
-<div class="field-row"><label>{{ c.name }} <small>{{ c.type }}{% if c.required %} · NOT NULL{% endif %}{% if c.pk %} · ключ{% endif %}</small><select name="mode_{{ i }}">{% set mode=request.form.get('mode_'~i, 'omit' if action=='INSERT' else ('null' if initial.get(c.name) is none else 'value')) %}{% for val,label in [('omit','Не передавать'),('value','Значение'),('null','NULL')] %}<option value="{{ val }}" {% if mode==val %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></label><label>Значение<textarea name="value_{{ i }}" rows="2">{{ request.form.get('value_'~i, initial.get(c.name) if initial.get(c.name) is not none else '') }}</textarea></label></div>
-{% else %}<p><b>{{ c.name }}</b> · {{ c.type }} · поле доступно только для чтения</p>{% endif %}{% endfor %}{% endif %}
-<button>{{ 'Удалить запись' if action=='DELETE' else 'Сохранить' }}</button><a class="cancel" href="{{ url_for('browse',profile=profile,schema=info.schema,table=info.name) }}">Отмена</a></form>{% endblock %}
+{% extends 'base.html' %}
+{% block body_class %}wide-page{% endblock %}
+{% block content %}
+{% set titles = {'INSERT': 'Новая запись', 'UPDATE': 'Изменение записи', 'DELETE': 'Подтверждение удаления'} %}
+<h1>{{ titles[action] }}</h1>
+<p>{{ info.schema }}.{{ info.name }}</p>
+
+<form method="post" class="panel">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  {% for key, value in [('profile', profile), ('schema', info.schema), ('table', info.name),
+                         ('action', action), ('token', token)] %}
+  <input type="hidden" name="{{ key }}" value="{{ value }}">
+  {% endfor %}
+
+  {% if action == 'DELETE' %}
+  <p>Будет удалена выбранная запись. Действие над связанными записями определяет внешний ключ.</p>
+  <dl>
+    {% for key, value in initial.items() %}
+    <dt>{{ key }}</dt>
+    <dd>{{ value }}</dd>
+    {% endfor %}
+  </dl>
+  {% else %}
+  <p>«Не передавать» использует DEFAULT при добавлении и сохраняет прежнее значение при изменении.
+     Пустая строка и NULL различаются. Даты и время — UTC.</p>
+  {% for column in info.columns %}
+    {% set index = loop.index0 %}
+    {% set writable = column.can_insert if action == 'INSERT' else column.can_update %}
+    {% if writable %}
+      {% set initial_value = initial.get(column.name) %}
+      {% set initial_mode = 'omit' if action == 'INSERT' else ('null' if initial_value is none else 'value') %}
+      {% set mode = request.form.get('mode_' ~ index, initial_mode) %}
+      <div class="field-row">
+        <label>
+          {{ column.name }}
+          <small>{{ column.type }}{% if column.required %} · NOT NULL{% endif %}{% if column.pk %} · ключ{% endif %}</small>
+          <select name="mode_{{ index }}">
+            {% for value, label in [('omit', 'Не передавать'), ('value', 'Значение'), ('null', 'NULL')] %}
+            <option value="{{ value }}" {% if mode == value %}selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label>
+          Значение
+          <textarea name="value_{{ index }}" rows="2">{{ request.form.get('value_' ~ index, initial_value if initial_value is not none else '') }}</textarea>
+        </label>
+      </div>
+    {% else %}
+    <p><b>{{ column.name }}</b> · {{ column.type }} · поле доступно только для чтения</p>
+    {% endif %}
+  {% endfor %}
+  {% endif %}
+
+  <button>{{ 'Удалить запись' if action == 'DELETE' else 'Сохранить' }}</button>
+  <a class="cancel" href="{{ url_for('browse', profile=profile, schema=info.schema, table=info.name) }}">Отмена</a>
+</form>
+{% endblock %}

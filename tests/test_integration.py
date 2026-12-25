@@ -1,20 +1,33 @@
-"""Real PostgreSQL integration tests. Run with scripts/test_stand.py."""
+"""Интеграционные тесты PostgreSQL. Запускаются через scripts/test_stand.py."""
+import http.cookiejar
 import json
 import os
-from pathlib import Path
 import re
 import unittest
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
-from datetime import datetime, timedelta, timezone
-import urllib.request
-import urllib.parse
-import http.cookiejar
 
 import psycopg
 from psycopg.types.json import Jsonb
-import db
+
 import app as web
+import db
+
+# Эти SQL-запросы проверяют функции PL/pgSQL напрямую.
+FIXTURE_QUERIES = {
+    'customer': ('SELECT', 'SELECT full_name FROM app_data.customers WHERE id=%s'),
+    'add_customer': ('INSERT', 'SELECT app_data.add_customer(%s,%s,%s) AS id'),
+    'update_customer': ('UPDATE', 'SELECT app_data.update_customer(%s,%s,%s,%s) AS updated'),
+    'action': ('ACTION', 'SELECT app_data.execute_action(%s,%s) AS id'),
+    'pair': ('BATCH', 'CALL app_data.add_customer_pair(%s,%s,%s,%s)'),
+    'health': ('SELECT', 'SELECT current_user AS db_user'),
+    'forbidden': ('DELETE', 'DELETE FROM app_log.constraint_violation_log WHERE backend_pid=%s'),
+    'direct_insert': ('INSERT', 'INSERT INTO app_data.customers(full_name, email) VALUES (%s, %s)'),
+}
 
 
 class StandTests(unittest.TestCase):
@@ -28,7 +41,12 @@ class StandTests(unittest.TestCase):
         return psycopg.connect(**config, row_factory=psycopg.rows.dict_row)
 
     def run_query(self, name, params=()):
-        return db.execute(name, params, session_id=self.sid)
+        if name not in FIXTURE_QUERIES:
+            return db.execute(name, params, session_id=self.sid)
+        operation, statement = FIXTURE_QUERIES[name]
+        if name == 'action':
+            operation = params[0] if params[0] in ('INSERT', 'UPDATE', 'DELETE', 'RESERVE', 'BATCH') else operation
+        return db.execute_statement(name, operation, statement, params, session_id=self.sid)
 
     def add(self):
         return self.run_query('add_customer', ('Test Customer', self.email, 'SECRET_PHONE'))[0]['id']
@@ -72,7 +90,7 @@ class StandTests(unittest.TestCase):
         event = self.assert_error('add_customer', ('Private Name',self.email,'SECRET_PHONE'), '23505', 'UNIQUE')
         self.assertEqual(event['db_role'], 'coursework_executor')
         self.assertIn('PL/pgSQL function',event['exception_context'])
-        # PostgreSQL may itself suppress key details when RLS is active.
+        # При включённом RLS PostgreSQL может скрывать сведения о ключе.
         self.assertIn(event['detail_text'], (None,'[REDACTED]'))
         with self.admin() as conn:
             self.assertEqual(conn.execute('SELECT count(*) AS n FROM app_data.customers WHERE email=%s',(self.email,)).fetchone()['n'],1)
@@ -95,7 +113,10 @@ class StandTests(unittest.TestCase):
         self.assert_error('action',params,'23P01','EXCLUDE')
 
     def test_07_trigger_one_event(self):
-        self.assert_error('add_customer', ('Test', self.sid+'@example.invalid',None),'P1001','TRIGGER')
+        email = self.sid + '@example.invalid'
+        self.assert_error('add_customer', ('Test', email, None), 'P1001', 'TRIGGER')
+        # Редактор работает под ролью приложения, у которой нет права вызывать capture_error.
+        self.assert_error('direct_insert', ('Test', email), 'P1001', 'TRIGGER')
 
     def test_08_rls_not_bypassed(self):
         self.assert_error('action', ('INSERT',Jsonb({'full_name':'Test','email':self.email,'owner_role':'someone_else'})), '42501','RLS')
@@ -104,8 +125,7 @@ class StandTests(unittest.TestCase):
         self.assertEqual(self.run_query('customer',(row['id'],)),[])
 
     def test_09_permission_error(self):
-        with patch.dict(db.QUERIES, {'forbidden':('DELETE','DELETE FROM app_log.constraint_violation_log WHERE backend_pid=%s')}):
-            self.assert_error('forbidden',(-1,),'42501','ACCESS')
+        self.assert_error('forbidden', (-1,), '42501', 'ACCESS')
 
     def test_10_user_exception(self):
         self.assert_error('update_customer',(-1,'Test',self.email,None),'P0002','PL/pgSQL')
@@ -161,10 +181,12 @@ class StandTests(unittest.TestCase):
         for unit in ('minute','hour','day'):
             rows=self.run_query('timeline',(now-timedelta(hours=1),now,unit))
             self.assertGreaterEqual(sum(row['error_count'] for row in rows),2)
-        params=(None,None,None,None,'23505','23505','customers','customers',None,None,'coursework_app','coursework_app',None,None)
-        rows=self.run_query('events',params)
+        filters = dict(since=None, until=None, sqlstate='23505', table='customers',
+                       constraint=None, user='coursework_app', application=None,
+                       database='coursework_db')
+        rows = self.run_query('events', filters)
         self.assertTrue(rows)
-        self.assertTrue(all(r['sqlstate']=='23505' for r in rows))
+        self.assertTrue(all(r['sqlstate'] == '23505' and r['database_name'] == 'coursework_db' for r in rows))
 
     def test_18_archive(self):
         eid=uuid4()
@@ -173,7 +195,7 @@ class StandTests(unittest.TestCase):
             self.assertGreaterEqual(conn.execute("SELECT app_log.archive_before(now()-interval '30 days') AS n").fetchone()['n'],1)
             self.assertTrue(conn.execute('SELECT 1 FROM app_log.log_archive WHERE event_id=%s',(eid,)).fetchone())
             self.assertIsNone(conn.execute('SELECT 1 FROM app_log.constraint_violation_log WHERE event_id=%s',(eid,)).fetchone())
-            conn.rollback()  # Administrative test changes are not retained.
+            conn.rollback()  # Откатываем изменения, сделанные администратором во время теста.
 
     def test_19_web_security_and_validation(self):
         client=web.app.test_client()
@@ -186,7 +208,7 @@ class StandTests(unittest.TestCase):
         with client.session_transaction() as s:
             s.update(logged_in=True,session_id=self.sid)
         self.assertEqual(client.get('/logout').status_code,405)
-        self.assertEqual(client.get('/customers/999999999/edit').status_code,404)
+        self.assertEqual(client.get('/data/change?schema=public&table=missing').status_code, 404)
         self.assertEqual(client.get('/logs?since=not-a-date').status_code,400)
         r=client.post('/connections/add',data={'csrf_token':token,'label':'Название','host':'db','port':'bad','dbname':self.email,'user':'reader','password':'PRIVATE_PASSWORD','sslmode':'prefer'})
         self.assertEqual(r.status_code,200)
@@ -221,6 +243,10 @@ class StandTests(unittest.TestCase):
         page=post('/data/change',data)
         self.assertIn('23505',page)
         self.assertIn('UNIQUE',get('/logs?sqlstate=23505'))
+        self.assertIn('Повторяющиеся события', get('/statistics'))
+        shop = get('/data?profile=electronics_demo&schema=public&table=products')
+        self.assertIn('electronics_shop', shop)
+        self.assertIn('MON-27', shop)
         self.assertIn('explorer.insert',get('/queries'))
         self.assertIn('coursework_db',get('/queries'))
         self.assertNotIn('Учебный пример',page)
